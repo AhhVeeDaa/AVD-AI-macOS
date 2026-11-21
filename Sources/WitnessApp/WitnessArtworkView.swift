@@ -1,3 +1,4 @@
+import AVDCore
 // Copyright 2026 Avida Buyombo
 // SPDX-License-Identifier: Apache-2.0
 
@@ -35,13 +36,16 @@ public struct WitnessKanjiMark: View {
     }
     
     private func loadKanjiImage() -> NSImage? {
-        let possiblePaths = [
-            Bundle.main.path(forResource: "witness_kanji_cyan", ofType: "png", inDirectory: "Assets"),
-            Bundle.main.path(forResource: "witness_kanji_cyan", ofType: "png"),
-            "/Users/ahhveedaa/.openclaw/workspace/AVD-AI-macOS/Resources/Assets/witness_kanji_cyan.png"
-        ]
-        
-        for path in possiblePaths.compactMap({ $0 }) {
+        var possiblePaths: [String] = []
+        if let p1 = Bundle.main.path(forResource: "witness_kanji_cyan", ofType: "png", inDirectory: "Assets") {
+            possiblePaths.append(p1)
+        }
+        if let p2 = Bundle.main.path(forResource: "witness_kanji_cyan", ofType: "png") {
+            possiblePaths.append(p2)
+        }
+        possiblePaths.append(WitnessPaths.applicationSupport.appendingPathComponent("Assets/witness_kanji_cyan.png").path)
+
+        for path in possiblePaths {
             if let img = NSImage(contentsOfFile: path) {
                 return img
             }

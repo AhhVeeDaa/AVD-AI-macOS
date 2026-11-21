@@ -114,6 +114,10 @@ struct CompactCompanionView: View {
     }
     
     private func submit() {
+        if vm.isStreaming {
+            vm.stopGeneration()
+            return
+        }
         let text = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         quickPrompt = ""

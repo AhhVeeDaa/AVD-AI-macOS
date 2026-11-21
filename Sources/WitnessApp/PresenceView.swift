@@ -98,11 +98,12 @@ struct PresenceView: View {
                 
                 Spacer()
                 
-                // Central Luminous Geometric Core
+                // Central Luminous Geometric Core (Multi-Tier with Predictive Halo)
                 GeometricEnergyCoreView(
                     state: vm.voiceManager.presenceState,
                     amplitude: vm.voiceManager.audioAmplitude,
-                    isReducedMotion: isReduceMotion
+                    isReducedMotion: isReduceMotion,
+                    hasActivePredictions: vm.indicatorState.hasActivePredictions
                 )
                 .frame(width: 320, height: 320)
                 

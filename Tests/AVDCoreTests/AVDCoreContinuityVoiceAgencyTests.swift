@@ -133,6 +133,6 @@ final class AVDCoreContinuityVoiceAgencyTests: XCTestCase {
         
         let result = await orchestrator.executePendingAction(pending)
         XCTAssertTrue(result.success)
-        XCTAssertTrue(result.output.contains("Witness macOS Runtime"))
+        XCTAssertTrue(result.output.contains("Witness System Diagnostic Report") || result.output.contains("Witness macOS Runtime"))
     }
 }

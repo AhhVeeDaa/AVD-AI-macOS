@@ -49,6 +49,11 @@ struct WitnessApp: App {
                     vm.toggleInteractionMode()
                 }
                 .keyboardShortcut("p", modifiers: [.command])
+
+                Button("Show Welcome & Onboarding...") {
+                    UserDefaults.standard.set(false, forKey: "witness_has_completed_onboarding_v170")
+                    NotificationCenter.default.post(name: NSNotification.Name("WitnessReopenOnboarding"), object: nil)
+                }
                 
                 Divider()
                 

@@ -48,6 +48,8 @@ public final class CoreOrchestrator: @unchecked Sendable {
     private let modelRouter = ModelRouter.shared
     private let identityLoader = WitnessIdentityLoader.shared
     private let toolRegistry = ToolRegistry.shared
+    private let studioRegistry = StudioRegistry.shared
+    private var activeStreamTask: Task<Void, Never>? = nil
     
     public init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -118,6 +120,13 @@ public final class CoreOrchestrator: @unchecked Sendable {
     
     // MARK: - Message Processing & Governed Tool Pipeline
     
+    public func cancelActiveStream() {
+        queue.async(flags: .barrier) {
+            self.activeStreamTask?.cancel()
+            self.activeStreamTask = nil
+        }
+    }
+
     public func processUserMessage(
         text: String,
         useRuntimeKernel: Bool = true,
@@ -183,13 +192,25 @@ public final class CoreOrchestrator: @unchecked Sendable {
         }
         
         // Stream from Model Router
-        Task {
+        let task = Task { [weak self] in
+            guard let self = self else { return }
             var fullAssistantReply = ""
             do {
-                let stream = modelRouter.streamResponse(messages: payloads)
+                let stream = self.modelRouter.streamResponse(messages: payloads)
                 for try await token in stream {
+                    if Task.isCancelled {
+                        break
+                    }
                     fullAssistantReply += token
                     onToken(token)
+                }
+                
+                if Task.isCancelled {
+                    if !fullAssistantReply.isEmpty {
+                        self.recordAssistantMessage(fullAssistantReply + " [Interrupted]")
+                    }
+                    onComplete(.failure(CancellationError()))
+                    return
                 }
                 
                 // Inspect for tool invocations formatted in ```tool_call ... ```
@@ -197,6 +218,7 @@ public final class CoreOrchestrator: @unchecked Sendable {
                     await self.handleToolCall(
                         action: toolAction,
                         originalReply: fullAssistantReply,
+                        onToken: onToken,
                         onProposed: onToolActionProposed,
                         onComplete: onComplete
                     )
@@ -221,45 +243,87 @@ public final class CoreOrchestrator: @unchecked Sendable {
                 onComplete(.failure(error))
             }
         }
+        queue.async(flags: .barrier) {
+            self.activeStreamTask = task
+        }
     }
     
     // MARK: - Tool Calling & Governed Execution
     
     private func extractToolCall(from text: String) -> (toolId: String, args: [String: Any])? {
-        guard let startRange = text.range(of: "```tool_call"),
-              let endRange = text.range(of: "```", range: startRange.upperBound..<text.endIndex) else {
-            return nil
+        // 1. Support markdown ```tool_call ... ```
+        if let startRange = text.range(of: "```tool_call"),
+           let endRange = text.range(of: "```", range: startRange.upperBound..<text.endIndex) {
+            let jsonStr = String(text[startRange.upperBound..<endRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let data = jsonStr.data(using: .utf8),
+               let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let toolId = dict["tool"] as? String ?? dict["tool_id"] as? String {
+                let params = dict["parameters"] as? [String: Any] ?? dict["arguments"] as? [String: Any] ?? [:]
+                return (toolId, params)
+            }
         }
-        let jsonStr = String(text[startRange.upperBound..<endRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let data = jsonStr.data(using: .utf8),
-              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let toolId = dict["tool"] as? String else {
-            return nil
+        
+        // 2. Support chat template token <|tool_call|> or <|tool_call>call
+        if let callTokenRange = text.range(of: "<|tool_call") {
+            let remainder = String(text[callTokenRange.upperBound...])
+            if let startBracket = remainder.range(of: "{") {
+                let jsonCandidate = String(remainder[startBracket.lowerBound...])
+                if let endBracket = jsonCandidate.range(of: "}") {
+                    let jsonSubstring = String(jsonCandidate[..<endBracket.upperBound])
+                    if let data = jsonSubstring.data(using: .utf8),
+                       let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                       let toolId = dict["tool"] as? String ?? dict["tool_id"] as? String {
+                        let params = dict["parameters"] as? [String: Any] ?? dict["arguments"] as? [String: Any] ?? [:]
+                        return (toolId, params)
+                    }
+                }
+            }
         }
-        let params = (dict["parameters"] as? [String: Any]) ?? [:]
-        return (toolId, params)
+        return nil
     }
-    
+
     private func handleToolCall(
         action: (toolId: String, args: [String: Any]),
         originalReply: String,
+        onToken: @escaping @Sendable (String) -> Void,
         onProposed: (@Sendable (PendingToolAction) -> Void)?,
-        onComplete: @escaping @Sendable (Result<String, Error>) -> Void
+        onComplete: @escaping @Sendable (Result<String, Error>) -> Void,
+        toolCallCount: Int = 0,
+        lastToolSignature: String = ""
     ) async {
+        // --- Tool call count guard (max 5 per turn) ---
+        let currentCount = toolCallCount + 1
+        guard currentCount <= 5 else {
+            let abortMsg = "\n\n⚠️ Tool call limit reached: Witness aborted after 5 consecutive tool invocations in a single turn to prevent runaway loops. Please refine your request."
+            recordAssistantMessage(originalReply + abortMsg)
+            onComplete(.success(originalReply + abortMsg))
+            return
+        }
+
+        // --- Loop detection: identical tool+args signature ---
+        let argsData = (try? JSONSerialization.data(withJSONObject: action.args, options: [.sortedKeys])) ?? Data()
+        let signature = "\(action.toolId):\(String(data: argsData, encoding: .utf8) ?? "")"
+        if !lastToolSignature.isEmpty && signature == lastToolSignature {
+            let loopMsg = "\n\n⚠️ Loop detected: the same tool call ('\(action.toolId)' with identical arguments) was invoked twice consecutively. Aborting to prevent an infinite loop."
+            recordAssistantMessage(originalReply + loopMsg)
+            onComplete(.success(originalReply + loopMsg))
+            return
+        }
+
         guard let toolDef = toolRegistry.tool(named: action.toolId) else {
             let errMsg = "Tool '\(action.toolId)' not found in registry."
             recordAssistantMessage("\(originalReply)\n\n[Tool Error: \(errMsg)]")
             onComplete(.success(originalReply))
             return
         }
-        
+
         // Parameter schema validation
         if case .failure(let err) = toolRegistry.validateParameters(tool: toolDef, args: action.args) {
             recordAssistantMessage("\(originalReply)\n\n[Schema Validation Error: \(err.localizedDescription)]")
             onComplete(.success(originalReply))
             return
         }
-        
+
         // Check permission boundary
         guard permissionEngine.evaluate(actionTier: toolDef.requiredTier, description: "Invoke tool '\(toolDef.name)'") else {
             let deniedMsg = "\n\n⚠️ Action '\(toolDef.name)' was prevented by permission level (\(permissionEngine.currentTier.rawValue))."
@@ -267,7 +331,7 @@ public final class CoreOrchestrator: @unchecked Sendable {
             onComplete(.success(originalReply + deniedMsg))
             return
         }
-        
+
         // If explicit approval required or restricted tier, propose action
         if toolDef.requiresExplicitApproval || permissionEngine.currentTier == .restricted {
             let pending = PendingToolAction(
@@ -281,14 +345,56 @@ public final class CoreOrchestrator: @unchecked Sendable {
             onComplete(.success(originalReply))
             return
         }
-        
-        // Authorized: execute tool
+
+        // --- Activity Centre: record task start ---
+        let taskId = UUID()
+        let taskRecord = StudioTaskRecord(
+            id: taskId,
+            name: "Tool: \(toolDef.name)",
+            studioId: "orchestrator",
+            status: .running,
+            progress: 0.1,
+            statusDescription: "Executing \(toolDef.id) with \(action.args.count) parameter(s)"
+        )
+        studioRegistry.recordTask(taskRecord)
+
+        // --- Authorized: execute tool with timeout guard ---
         do {
             let res = try await toolDef.handler(action.args)
+
+            // Activity Centre: success
+            studioRegistry.updateTask(id: taskId, status: .completed, progress: 1.0,
+                                      description: res.success ? "Completed successfully" : (res.error ?? "Returned failure"))
+
             let resultBlock = "\n\n[Tool '\(toolDef.name)' Result]:\n\(res.output)"
             recordAssistantMessage(originalReply + resultBlock)
-            onComplete(.success(originalReply + resultBlock))
+
+            // Smart Follow-Up Turn: Feed tool result back to the model for intelligent synthesis
+            let followUpPayloads: [ChatMessagePayload] = [
+                ChatMessagePayload(role: "system", content: "You are Witness. The tool '\(toolDef.name)' was executed and returned the following data. Synthesize a concise, clear response to the user explaining the result.\n\nOutput:\n\(res.output)"),
+                ChatMessagePayload(role: "user", content: "Synthesize this result.")
+            ]
+            var synthesis = "\n\n"
+            if let followUpStream = try? modelRouter.streamResponse(messages: followUpPayloads) {
+                for try await token in followUpStream {
+                    synthesis += token
+                    onToken(token)
+                }
+                recordAssistantMessage(synthesis)
+            }
+
+            onComplete(.success(originalReply + resultBlock + synthesis))
+        } catch is CancellationError {
+            let timeoutResult = ToolExecutionResult(success: false, output: "", error: "Tool timed out after 30s")
+            studioRegistry.updateTask(id: taskId, status: .failed, progress: 0.0,
+                                      description: "Timed out", error: "Exceeded 30-second deadline")
+            let errBlock = "\n\n[Tool '\(toolDef.name)' timed out after 30 seconds. The operation was cancelled.]"
+            recordAssistantMessage(originalReply + errBlock)
+            _ = timeoutResult
+            onComplete(.success(originalReply + errBlock))
         } catch {
+            studioRegistry.updateTask(id: taskId, status: .failed, progress: 0.0,
+                                      description: "Execution failed", error: error.localizedDescription)
             let errBlock = "\n\n[Tool Execution Failed]: \(error.localizedDescription)"
             recordAssistantMessage(originalReply + errBlock)
             onComplete(.success(originalReply + errBlock))
@@ -327,17 +433,36 @@ public final class CoreOrchestrator: @unchecked Sendable {
     }
     
     private func loadConversations() {
-        guard let data = try? Data(contentsOf: storageURL),
-              let list = try? JSONDecoder().decode([ConversationSession].self, from: data),
-              !list.isEmpty else {
-            let defaultSession = ConversationSession(title: "Initial Session")
-            self.sessions = [defaultSession]
-            self.currentSessionId = defaultSession.id
-            saveConversations()
+        guard let data = try? Data(contentsOf: storageURL) else {
+            initDefaultSession()
             return
         }
-        self.sessions = list
-        self.currentSessionId = list.first?.id
+        
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        
+        if let list = try? decoder.decode([ConversationSession].self, from: data), !list.isEmpty {
+            self.sessions = list
+            self.currentSessionId = list.first?.id
+            return
+        }
+        
+        // Fallback for sessions encoded with secondary date strategy
+        let secondaryDecoder = JSONDecoder()
+        if let list = try? secondaryDecoder.decode([ConversationSession].self, from: data), !list.isEmpty {
+            self.sessions = list
+            self.currentSessionId = list.first?.id
+            return
+        }
+        
+        initDefaultSession()
+    }
+    
+    private func initDefaultSession() {
+        let defaultSession = ConversationSession(title: "Initial Session")
+        self.sessions = [defaultSession]
+        self.currentSessionId = defaultSession.id
+        saveConversations()
     }
     
     private func saveConversations() {

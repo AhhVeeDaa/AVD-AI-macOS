@@ -8,14 +8,16 @@ public struct GeometricEnergyCoreView: View {
     let state: PresenceState
     let amplitude: CGFloat
     let isReducedMotion: Bool
+    var hasActivePredictions: Bool = false
     
     @State private var rotation: Double = 0
     @State private var pulseScale: CGFloat = 1.0
     
-    public init(state: PresenceState, amplitude: CGFloat = 0.0, isReducedMotion: Bool = false) {
+    public init(state: PresenceState, amplitude: CGFloat = 0.0, isReducedMotion: Bool = false, hasActivePredictions: Bool = false) {
         self.state = state
         self.amplitude = amplitude
         self.isReducedMotion = isReducedMotion
+        self.hasActivePredictions = hasActivePredictions
     }
     
     public var body: some View {
@@ -51,6 +53,21 @@ public struct GeometricEnergyCoreView: View {
                         .frame(width: 140, height: 140)
                         .scaleEffect(ringScale)
                         .rotationEffect(.degrees(dynamicRotation * (i % 2 == 0 ? 1 : -1)))
+                }
+                
+                // Tier 3: Predictive Orbital Halo (Active when predictions or forecasts are evaluated)
+                if hasActivePredictions {
+                    Circle()
+                        .strokeBorder(
+                            AngularGradient(
+                                gradient: Gradient(colors: [WitnessTheme.amberAccent, Color.clear, WitnessTheme.cyanAccent, Color.clear, WitnessTheme.amberAccent]),
+                                center: .center
+                            ),
+                            lineWidth: 1.8
+                        )
+                        .frame(width: 210, height: 210)
+                        .rotationEffect(.degrees(isReducedMotion ? 0 : time * 28))
+                        .scaleEffect(coreScale * 1.05)
                 }
                 
                 // Outer Hexagonal Resonance Cage

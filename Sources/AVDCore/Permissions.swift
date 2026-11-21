@@ -122,11 +122,17 @@ public final class PermissionEngine: @unchecked Sendable {
     }
     
     private func loadAuditLog() {
-        guard let data = try? Data(contentsOf: auditLogURL),
-              let list = try? JSONDecoder().decode([PermissionAuditRecord].self, from: data) else {
+        guard let data = try? Data(contentsOf: auditLogURL) else { return }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let list = try? decoder.decode([PermissionAuditRecord].self, from: data) {
+            self._auditLog = list
             return
         }
-        self._auditLog = list
+        let secondary = JSONDecoder()
+        if let list = try? secondary.decode([PermissionAuditRecord].self, from: data) {
+            self._auditLog = list
+        }
     }
     
     private func persistAuditLog() {

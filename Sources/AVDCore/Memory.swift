@@ -287,12 +287,22 @@ public final class MemoryManager: @unchecked Sendable {
     }
     
     private func loadFromDisk() {
-        guard let data = try? Data(contentsOf: storageURL),
-              let list = try? JSONDecoder().decode([MemoryItem].self, from: data) else {
+        guard let data = try? Data(contentsOf: storageURL) else {
             seedInitialMemories()
             return
         }
-        self.items = list
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let list = try? decoder.decode([MemoryItem].self, from: data) {
+            self.items = list
+            return
+        }
+        let secondary = JSONDecoder()
+        if let list = try? secondary.decode([MemoryItem].self, from: data) {
+            self.items = list
+            return
+        }
+        seedInitialMemories()
     }
     
     private func seedInitialMemories() {

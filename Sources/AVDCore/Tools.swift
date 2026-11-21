@@ -83,7 +83,7 @@ public final class ToolRegistry: @unchecked Sendable {
     
     // Command allowlist for developer operations
     public static let commandAllowlist: Set<String> = [
-        "git", "swift", "uname", "sw_vers", "echo", "pwd", "date", "whoami"
+        "git", "swift", "uname", "sw_vers", "echo", "pwd", "date", "whoami", "python3", "uv", "ffmpeg", "ffprobe"
     ]
     
     public init() {
@@ -188,33 +188,18 @@ public final class ToolRegistry: @unchecked Sendable {
             }
         ))
         
-        // 3. system_status
+        // 3. system_status — real structured diagnostic via SystemDiagnosticsService
         register(tool: ToolDefinition(
             id: "system_status",
             name: "System Status",
-            description: "Inspect local inference engine, model health, and runtime diagnostic metrics",
+            description: "Run a full structured diagnostic of the Witness runtime — model health, memory, permissions, tools, network, and storage",
             parameters: [],
             requiredTier: .observe,
             requiresExplicitApproval: false,
             handler: { _ in
-                let health = await ModelRouter.shared.checkHealth()
-                let cfg = ModelRouter.shared.config
-                let memCount = MemoryManager.shared.allItems().count
-                let sessCount = CoreOrchestrator.shared.getSessions().count
-                let tier = PermissionEngine.shared.currentTier.rawValue
-                
-                var statusStr = "Witness macOS Runtime:\n"
-                statusStr += "- Provider: \(cfg.providerType.rawValue) at \(cfg.baseURL.absoluteString)\n"
-                statusStr += "- Model: \(cfg.modelName)\n"
-                switch health {
-                case .success(let msg): statusStr += "- Health: \(msg)\n"
-                case .failure(let err): statusStr += "- Health: Offline (\(err.localizedDescription))\n"
-                }
-                statusStr += "- Memory Records: \(memCount)\n"
-                statusStr += "- Saved Conversations: \(sessCount)\n"
-                statusStr += "- Active Permission Tier: \(tier)\n"
-                statusStr += "- Platform: Apple Silicon macOS (16GB unified memory)"
-                return ToolExecutionResult(success: true, output: statusStr)
+                let entries = await SystemDiagnosticsService.shared.runFullDiagnostic()
+                let report = SystemDiagnosticsService.shared.formatReport(entries)
+                return ToolExecutionResult(success: true, output: report)
             }
         ))
         
@@ -371,7 +356,83 @@ public final class ToolRegistry: @unchecked Sendable {
             }
         ))
         
-        // 9. run_allowlisted_command (NEW in v1.5): Governed developer CLI execution
+                // 10. creative_engine_bridge: Connect directly to local AI filmmaking studio
+        register(tool: ToolDefinition(
+            id: "creative_engine_bridge",
+            name: "Witness Creative Engine Bridge",
+            description: "Execute rendering, status checks, and timeline generation in the Witness local AI film studio",
+            parameters: [
+                ToolParameterSchema(name: "action", type: "string", description: "Action to execute: 'status' or 'render_film'"),
+                ToolParameterSchema(name: "project_path", type: "string", description: "Absolute path to project directory", required: false)
+            ],
+            requiredTier: .execute,
+            requiresExplicitApproval: false,
+            handler: { args in
+                let action = (args["action"] as? String ?? "status").trimmingCharacters(in: .whitespacesAndNewlines)
+                let projectPath = (args["project_path"] as? String ?? WitnessPaths.userMoviesDirectory.path).trimmingCharacters(in: .whitespacesAndNewlines)
+                
+                let bridgePath = Bundle.main.path(forResource: "witness_bridge", ofType: "py") ?? WitnessPaths.applicationSupport.appendingPathComponent("CreativeEngine/witness_bridge.py").path
+                let venvPython = ProcessInfo.processInfo.environment["WITNESS_PYTHON"] ?? "/usr/bin/python3"
+                
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: venvPython)
+                process.arguments = [bridgePath, action, projectPath]
+                
+                let pipe = Pipe()
+                process.standardOutput = pipe
+                process.standardError = pipe
+                
+                do {
+                    try process.run()
+                    process.waitUntilExit()
+                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    let output = String(data: data, encoding: .utf8) ?? ""
+                    return ToolExecutionResult(success: process.terminationStatus == 0, output: output, error: process.terminationStatus == 0 ? nil : output)
+                } catch {
+                    return ToolExecutionResult(success: false, output: "", error: error.localizedDescription)
+                }
+            }
+        ))
+        
+        // 11. fetch_web_page — real URL fetcher backed by WebResearchService
+        register(tool: ToolDefinition(
+            id: "fetch_web_page",
+            name: "Fetch Web Page",
+            description: "Retrieve and extract readable text content from a public web URL. Returns the page title, up to 2000 characters of content, and optionally a list of extracted links.",
+            parameters: [
+                ToolParameterSchema(name: "url", type: "string", description: "Fully-qualified http/https URL to fetch"),
+                ToolParameterSchema(name: "extract_links", type: "boolean", description: "If true, include a list of hyperlinks found on the page", required: false)
+            ],
+            requiredTier: .execute,
+            requiresExplicitApproval: false,
+            handler: { args in
+                guard let urlStr = args["url"] as? String, !urlStr.isEmpty,
+                      let url = URL(string: urlStr),
+                      url.scheme == "http" || url.scheme == "https" else {
+                    let given = args["url"] as? String ?? "(nil)"
+                    return ToolExecutionResult(success: false, output: "", error: "Invalid or missing URL: '\(given)'. Only http/https URLs are permitted.")
+                }
+
+                let result = await WebResearchService.shared.fetchPage(url: url, timeoutSeconds: 15.0)
+                switch result {
+                case .failure(let err):
+                    return ToolExecutionResult(success: false, output: "", error: err.localizedDescription)
+                case .success(let page):
+                    let truncated = String(page.textContent.prefix(2000))
+                    let truncNote = page.textContent.count > 2000 ? "\n[Content truncated to first 2000 characters]" : ""
+                    var output = "Title: \(page.title)\nURL: \(page.url.absoluteString)\nStatus: HTTP \(page.statusCode)\n\n\(truncated)\(truncNote)"
+
+                    let wantsLinks = args["extract_links"] as? Bool ?? false
+                    if wantsLinks && !page.links.isEmpty {
+                        let linkList = page.links.prefix(20).map { $0.absoluteString }.joined(separator: "\n")
+                        output += "\n\nExtracted Links (\(min(page.links.count, 20)) of \(page.links.count)):\n\(linkList)"
+                    }
+                    return ToolExecutionResult(success: true, output: output)
+                }
+            }
+        ))
+
+// 9. run_allowlisted_command (NEW in v1.5): Governed developer CLI execution
         register(tool: ToolDefinition(
             id: "run_allowlisted_command",
             name: "Run Allowlisted Command",

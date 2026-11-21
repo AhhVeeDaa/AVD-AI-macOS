@@ -56,6 +56,29 @@ final class AppViewModel: ObservableObject {
     @Published var activeAgentAssessment: TaskComplexityAssessment? = nil
     @Published var isDiscoveringDevices: Bool = false
     
+    // Studios, Projects & Tasks Ecosystem
+    @Published var studios: [StudioManifest] = []
+    @Published var assets: [UnifiedAsset] = []
+    @Published var projects: [StudioProject] = []
+    @Published var tasks: [StudioTaskRecord] = []
+    @Published var selectedStudioId: String? = "creative"
+    
+    // Generation Timing & Analytics
+    @Published var generationStartTime: Date? = nil
+    @Published var lastResponseDuration: TimeInterval? = nil
+    
+    // Constant Computing (v1.7.1)
+    @Published var operatingProfile: OperatingProfile = .balanced
+    @Published var indicatorState: MultiTierIndicatorState = MultiTierIndicatorState()
+    @Published var contextItems: [ContextItem] = []
+    @Published var activePredictions: [PredictiveItem] = []
+    @Published var telemetryRecords: [TaskTelemetryRecord] = []
+    
+    private let constantComputing = ConstantComputingKernel.shared
+    private let contextualKernel = ContextualKernel.shared
+    private let predictiveEngine = PredictiveOperationsEngine.shared
+    private let telemetry = OperationalTelemetry.shared
+    
     private let orchestrator = CoreOrchestrator.shared
     private let memoryManager = MemoryManager.shared
     private let permissionEngine = PermissionEngine.shared
@@ -65,16 +88,66 @@ final class AppViewModel: ObservableObject {
     private let discoveryService = DeviceDiscoveryService.shared
     private let decisionLayer = DecisionLayer.shared
     private let modelRegistry = ModelRegistry.shared
+    private let studioRegistry = StudioRegistry.shared
+    private let notificationService = WitnessNotificationService.shared
     
     init() {
+        seedDefaultExtensionsIfNeeded()
+        seedCreativeEngineIfNeeded()
         refreshState()
         checkConnection()
         triggerDeviceDiscovery()
+    }
+
+    // MARK: - First-launch seeding
+
+    /// Copies bundled DefaultExtensions into the user's Extensions directory on first launch.
+    /// Only copies an extension if it does not already exist there (preserves user edits).
+    private func seedDefaultExtensionsIfNeeded() {
+        guard let defaultsURL = Bundle.main.url(forResource: "DefaultExtensions", withExtension: nil) else { return }
+        let extDest = WitnessPaths.extensions
+        do {
+            try FileManager.default.createDirectory(at: extDest, withIntermediateDirectories: true)
+            let items = try FileManager.default.contentsOfDirectory(at: defaultsURL, includingPropertiesForKeys: nil)
+            for item in items {
+                let dest = extDest.appendingPathComponent(item.lastPathComponent)
+                if !FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.copyItem(at: item, to: dest)
+                }
+            }
+        } catch {
+            // Non-fatal: extensions directory seeding failure should not crash on first launch
+            print("[AppViewModel] Extension seeding error: \(error)")
+        }
+    }
+
+    /// Copies the bundled Creative Engine scripts into Application Support on first launch.
+    /// Uses the bundle copy so the app is not tied to the developer's workspace.
+    private func seedCreativeEngineIfNeeded() {
+        let engineDest = WitnessPaths.applicationSupport.appendingPathComponent("CreativeEngine")
+        let bridgeDest = engineDest.appendingPathComponent("witness_bridge.py")
+        guard !FileManager.default.fileExists(atPath: bridgeDest.path) else { return }
+        guard let bundledBridge = Bundle.main.url(forResource: "witness_bridge", withExtension: "py"),
+              let bundledModule = Bundle.main.url(forResource: "witness_creative", withExtension: nil) else { return }
+        do {
+            try FileManager.default.createDirectory(at: engineDest, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: bundledBridge, to: bridgeDest)
+            let moduleDest = engineDest.appendingPathComponent("witness_creative")
+            if !FileManager.default.fileExists(atPath: moduleDest.path) {
+                try FileManager.default.copyItem(at: bundledModule, to: moduleDest)
+            }
+        } catch {
+            print("[AppViewModel] Creative Engine seeding error: \(error)")
+        }
     }
     
     func refreshState() {
         if conversationSearchQuery.isEmpty {
             self.sessions = orchestrator.getSessions()
+        self.studios = studioRegistry.allStudios()
+        self.assets = studioRegistry.allAssets()
+        self.projects = studioRegistry.allProjects()
+        self.tasks = studioRegistry.allTasks()
         } else {
             self.sessions = orchestrator.searchConversations(query: conversationSearchQuery)
         }
@@ -94,6 +167,66 @@ final class AppViewModel: ObservableObject {
         self.portString = "\(cfg.port)"
         self.modelName = cfg.modelName
         self.temperature = cfg.temperature
+        
+        // Constant Computing refresh
+        self.operatingProfile = constantComputing.getProfile()
+        self.contextItems = contextualKernel.allContextItems()
+        self.telemetryRecords = telemetry.recentRecords(limit: 15)
+        self.indicatorState = constantComputing.evaluateReadiness(
+            modelConnected: isConnected,
+            diagnosticsHealthy: true,
+            activeTasksCount: self.tasks.filter { $0.status == .running }.count
+        )
+        refreshPredictions()
+    }
+    
+    // MARK: - Constant Computing Methods
+    
+    func setOperatingProfile(_ profile: OperatingProfile) {
+        constantComputing.setProfile(profile)
+        self.operatingProfile = profile
+    }
+    
+    func setContextItem(key: String, value: String, projectId: UUID? = nil, provenance: ContextProvenance = .userInstruction) {
+        contextualKernel.setContext(key: key, value: value, projectId: projectId, provenance: provenance)
+        self.contextItems = contextualKernel.allContextItems()
+    }
+    
+    func markContextStale(id: UUID) {
+        contextualKernel.markStale(id: id)
+        self.contextItems = contextualKernel.allContextItems()
+    }
+    
+    func deleteContextItem(id: UUID) {
+        contextualKernel.deleteContext(id: id)
+        self.contextItems = contextualKernel.allContextItems()
+    }
+    
+    func refreshPredictions() {
+        let mem = ProcessInfo.processInfo.physicalMemory
+        let freeMemMB = Double(mem) / (1024.0 * 1024.0) // Estimate physical RAM for heuristics
+        self.activePredictions = predictiveEngine.evaluatePredictions(
+            activeProjects: self.projects,
+            studios: self.studios,
+            hardwareFreeMemoryMB: freeMemMB > 16384 ? 4096 : 1024,
+            diskFreeSpaceGB: 45.0,
+            modelConnected: isConnected
+        )
+        self.indicatorState = constantComputing.evaluateReadiness(
+            modelConnected: isConnected,
+            diagnosticsHealthy: true,
+            activeTasksCount: self.tasks.filter { $0.status == .running }.count
+        )
+    }
+    
+    func dismissPrediction(id: UUID) {
+        predictiveEngine.dismissPrediction(id: id)
+        self.activePredictions = predictiveEngine.allActivePredictions()
+        self.indicatorState = constantComputing.evaluateReadiness(
+            modelConnected: isConnected,
+            diagnosticsHealthy: true,
+            activeTasksCount: self.tasks.filter { $0.status == .running }.count
+        )
     }
     
     func checkConnection() {
@@ -178,7 +311,21 @@ final class AppViewModel: ObservableObject {
         let assessment = decisionLayer.assessTask(userQuery: trimmed)
         self.activeAgentAssessment = assessment
         
+        // Check if query should route to a specialized Studio
+        if let route = studioRegistry.routeIntent(query: trimmed) {
+            let task = StudioTaskRecord(
+                name: "Studio Route: \(route.studio.name)",
+                studioId: route.studio.id,
+                conversationId: activeSession?.id,
+                status: .running,
+                statusDescription: route.rationale
+            )
+            studioRegistry.recordTask(task)
+            self.tasks = studioRegistry.allTasks()
+        }
+
         isStreaming = true
+        generationStartTime = Date()
         currentStreamingText = ""
         statusMessage = "Witness (\(assessment.recommendedAgentRole.rawValue)) contemplating..."
         
@@ -211,11 +358,22 @@ final class AppViewModel: ObservableObject {
                     if self.voiceEnabled || self.activeInteractionMode == .presence {
                         self.voiceManager.finishStreamingSpeech()
                     }
+                    if let start = self.generationStartTime {
+                        self.lastResponseDuration = Date().timeIntervalSince(start)
+                    }
                     switch result {
-                    case .success:
+                    case .success(let reply):
                         self.statusMessage = ""
+                        self.notificationService.notifyResponseCompleted(
+                            title: self.activeSession?.title ?? "Conversation",
+                            preview: reply
+                        )
                     case .failure(let err):
-                        self.statusMessage = "Error: \(err.localizedDescription)"
+                        if err is CancellationError {
+                            self.statusMessage = "Interrupted"
+                        } else {
+                            self.statusMessage = "Error: \(err.localizedDescription)"
+                        }
                         if self.activeInteractionMode == .presence {
                             self.voiceManager.presenceState = .error
                         }
@@ -226,6 +384,52 @@ final class AppViewModel: ObservableObject {
         )
     }
     
+    func stopGeneration() {
+        guard isStreaming else { return }
+        orchestrator.cancelActiveStream()
+        isStreaming = false
+        if let start = generationStartTime {
+            lastResponseDuration = Date().timeIntervalSince(start)
+        }
+        statusMessage = "Interrupted by user"
+        refreshState()
+    }
+    
+    func regenerateLastResponse() {
+        guard let session = activeSession, !isStreaming else { return }
+        // Find last user prompt
+        guard let lastUserMsg = session.messages.last(where: { $0.role == "user" }) else { return }
+        sendMessage(lastUserMsg.content)
+    }
+    
+    func copyMessageText(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+    
+    func exportCurrentConversationMarkdown() -> String? {
+        guard let session = activeSession else { return nil }
+        var md = "# \(session.title)\n"
+        md += "*Created: \(session.createdAt.formatted())*\n\n"
+        for msg in session.messages {
+            let sender = msg.role == "user" ? "### You" : "### Witness"
+            md += "\(sender) — \(msg.timestamp.formatted(date: .omitted, time: .shortened))\n\n"
+            md += "\(msg.content)\n\n---\n\n"
+        }
+        return md
+    }
+    
+    func saveConversationToFile() {
+        guard let md = exportCurrentConversationMarkdown(), let session = activeSession else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Witness_\(session.title.replacingOccurrences(of: " ", with: "_")).md"
+        panel.allowedContentTypes = [.plainText]
+        if panel.runModal() == .OK, let url = panel.url {
+            try? md.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
     // MARK: - Tool Approvals
     
     func approvePendingAction() {
