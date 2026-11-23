@@ -203,6 +203,20 @@ public final class ToolRegistry: @unchecked Sendable {
             }
         ))
         
+        // 3b. get_system_time — Verified real-time local clock and timezone awareness
+        register(tool: ToolDefinition(
+            id: "get_system_time",
+            name: "System Clock & Time",
+            description: "Retrieve verified local system time, date, day of the week, timezone, and UTC time from the physical macOS operating system",
+            parameters: [],
+            requiredTier: .observe,
+            requiresExplicitApproval: false,
+            handler: { _ in
+                let ctx = SystemContextService.shared.getCurrentContext()
+                return ToolExecutionResult(success: true, output: ctx.promptDescription)
+            }
+        ))
+        
         // 4. memory_manage
         register(tool: ToolDefinition(
             id: "memory_manage",

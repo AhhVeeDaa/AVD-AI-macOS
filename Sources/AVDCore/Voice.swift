@@ -59,11 +59,21 @@ public final class VoiceManager: NSObject, ObservableObject, AVSpeechSynthesizer
         super.init()
         synthesizer.delegate = self
         self.availableVoices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.starts(with: "en") }
-        if let defaultVoice = AVSpeechSynthesisVoice(language: "en-US") {
+        if let saved = UserDefaults.standard.string(forKey: "witness_selected_voice_id"),
+           availableVoices.contains(where: { $0.identifier == saved }) {
+            self.selectedVoiceIdentifier = saved
+        } else if let defaultVoice = AVSpeechSynthesisVoice(language: "en-US") {
             self.selectedVoiceIdentifier = defaultVoice.identifier
         }
         self.recognitionAvailable = speechRecognizer?.isAvailable ?? false
         refreshPermissionStates()
+    }
+    
+    public func setVoice(identifier: String) {
+        if availableVoices.contains(where: { $0.identifier == identifier }) {
+            self.selectedVoiceIdentifier = identifier
+            UserDefaults.standard.set(identifier, forKey: "witness_selected_voice_id")
+        }
     }
     
     public func refreshPermissionStates() {

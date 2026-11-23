@@ -163,13 +163,16 @@ public final class CoreOrchestrator: @unchecked Sendable {
         // Use runtime identity kernel for fast inference unless deep prompt is requested
         let systemPrompt = useRuntimeKernel ? identityLoader.getRuntimeKernelPrompt() : identityLoader.getSystemPrompt()
         
+        // Dynamic real-time system clock
+        let temporalContext = SystemContextService.shared.getCurrentContext().promptDescription
+        
         // BM25/Lexical intelligent memory retrieval based on user query
         let memoryContext = memoryManager.retrieveRelevantContext(query: text, maxTokens: 800)
         
         // Tool registry prompt
         let toolPrompt = toolRegistry.generateToolPrompt()
         
-        var fullSystemInstruction = systemPrompt
+        var fullSystemInstruction = systemPrompt + "\n\n" + temporalContext
         if !memoryContext.isEmpty {
             fullSystemInstruction += "\n\n" + memoryContext
         }

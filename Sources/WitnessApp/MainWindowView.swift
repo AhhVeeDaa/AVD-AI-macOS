@@ -24,6 +24,7 @@ struct MainWindowView: View {
         
         // Infrastructure
         case capabilities = "Capabilities"
+        case externalModels = "External Intelligence"
         case memory = "Memory Vault"
         case permissions = "Permissions"
         case settings = "Settings"
@@ -39,6 +40,7 @@ struct MainWindowView: View {
             case .studio: return "film"
             case .assets: return "folder"
             case .capabilities: return "wrench.and.screwdriver"
+            case .externalModels: return "bolt.horizontal"
             case .memory: return "externaldrive"
             case .permissions: return "lock.shield"
             case .settings: return "gearshape"
@@ -121,7 +123,7 @@ struct MainWindowView: View {
                     navigationGroup(title: "Workspaces", tabs: [.studios, .studio, .assets])
                     
                     // Infrastructure Group
-                    navigationGroup(title: "Infrastructure", tabs: [.capabilities, .memory, .permissions, .settings])
+                    navigationGroup(title: "Infrastructure", tabs: [.capabilities, .externalModels, .memory, .permissions, .settings])
                     
                     Divider()
                         .background(WitnessTheme.borderSubtle)
@@ -266,6 +268,8 @@ struct MainWindowView: View {
             AssetLibraryView(vm: vm)
         case .capabilities:
             CapabilitiesView(vm: vm)
+        case .externalModels:
+            ExternalModelInterfaceView(vm: vm)
         case .memory:
             MemoryManagerView(vm: vm)
         case .permissions:

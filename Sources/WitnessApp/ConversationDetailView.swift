@@ -23,16 +23,30 @@ struct ConversationDetailView: View {
                     LazyVStack(spacing: 16) {
                         if let messages = vm.activeSession?.messages, !messages.isEmpty {
                             ForEach(messages) { msg in
-                                MessageBubbleView(message: msg)
-                                    .id(msg.id)
+                                MessageBubbleView(message: msg, onReplay: {
+                                    vm.voiceManager.speak(text: msg.content)
+                                })
+                                .id(msg.id)
                             }
                         } else {
                             emptyConversationView
                         }
                         
+                        // Active Streaming Bubble
                         if vm.isStreaming {
-                            StreamingBubbleView(currentText: vm.currentStreamingText, status: vm.statusMessage)
-                                .id("streaming_active")
+                            StreamingBubbleView(
+                                currentText: vm.currentStreamingText,
+                                status: vm.statusMessage,
+                                startTime: vm.generationStartTime
+                            )
+                            .id("streaming_active")
+                        }
+                        
+                        // Queued Messages Preview (Never Disappear)
+                        if !vm.pendingMessageQueue.isEmpty {
+                            ForEach(Array(vm.pendingMessageQueue.enumerated()), id: \.offset) { index, queuedText in
+                                queuedMessageRow(text: queuedText, index: index)
+                            }
                         }
                     }
                     .padding(24)
@@ -75,10 +89,56 @@ struct ConversationDetailView: View {
                     Text(vm.isConnected ? "Connected to \(vm.modelName)" : "Local Model Offline")
                         .font(.system(size: 10))
                         .foregroundColor(WitnessTheme.textMuted)
+                    
+                    if let dur = vm.lastResponseDuration {
+                        Text("•")
+                            .foregroundColor(WitnessTheme.textMuted)
+                        Text(String(format: "Last: %.1fs", dur))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(WitnessTheme.cyanAccent)
+                    }
                 }
             }
             
             Spacer()
+            
+            // Voice Changer Picker
+            HStack(spacing: 4) {
+                Image(systemName: "person.wave.2")
+                    .font(.system(size: 11))
+                    .foregroundColor(WitnessTheme.textMuted)
+                
+                Picker("", selection: Binding(
+                    get: { vm.voiceManager.selectedVoiceIdentifier },
+                    set: { vm.voiceManager.setVoice(identifier: $0) }
+                )) {
+                    ForEach(vm.voiceManager.availableVoices, id: \.identifier) { voice in
+                        Text(voice.name).tag(voice.identifier)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(width: 140)
+            }
+            
+            // Repeat Last Speech Button
+            Button(action: {
+                vm.voiceManager.replayLastResponse()
+            }) {
+                HStack(spacing: 4) {
+                    Image(systemName: "repeat")
+                        .font(.system(size: 10))
+                    Text("Repeat")
+                        .font(.system(size: 11))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(WitnessTheme.bgSurface)
+                .foregroundColor(vm.voiceManager.lastSpokenResponse.isEmpty ? WitnessTheme.textMuted : WitnessTheme.textSecondary)
+                .cornerRadius(6)
+            }
+            .buttonStyle(.plain)
+            .disabled(vm.voiceManager.lastSpokenResponse.isEmpty)
+            .help("Replay last spoken response")
             
             // Voice Readback Toggle
             Button(action: {
@@ -136,15 +196,15 @@ struct ConversationDetailView: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(WitnessTheme.redAlert)
                 .buttonStyle(.plain)
-            } else {
-                Button(action: submitMessage) {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 20))
-                        .foregroundColor(inputText.trimmingCharacters(in: .whitespaces).isEmpty ? WitnessTheme.textMuted : WitnessTheme.cyanAccent)
-                }
-                .buttonStyle(.plain)
-                .disabled(inputText.trimmingCharacters(in: .whitespaces).isEmpty)
             }
+            
+            Button(action: submitMessage) {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 20))
+                    .foregroundColor(inputText.trimmingCharacters(in: .whitespaces).isEmpty ? WitnessTheme.textMuted : WitnessTheme.cyanAccent)
+            }
+            .buttonStyle(.plain)
+            .disabled(inputText.trimmingCharacters(in: .whitespaces).isEmpty)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -152,10 +212,42 @@ struct ConversationDetailView: View {
     }
     
     private func submitMessage() {
-        guard !inputText.trimmingCharacters(in: .whitespaces).isEmpty && !vm.isStreaming else { return }
+        guard !inputText.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         let text = inputText
         inputText = ""
         vm.sendMessage(text)
+    }
+    
+    // MARK: - Queued Message Row
+    private func queuedMessageRow(text: String, index: Int) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Spacer(minLength: 60)
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack(spacing: 6) {
+                    ProgressView().scaleEffect(0.5)
+                    Text("Queued (#\(index + 1))")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(WitnessTheme.amberAccent)
+                }
+                
+                Text(text)
+                    .font(.system(size: 13))
+                    .lineSpacing(3)
+                    .foregroundColor(WitnessTheme.textPrimary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(WitnessTheme.bgElevated.opacity(0.8))
+                    .cornerRadius(8)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(WitnessTheme.amberAccent.opacity(0.4), lineWidth: 0.5)
+                    )
+            }
+            Image(systemName: "person.circle.fill")
+                .font(.system(size: 20))
+                .foregroundColor(WitnessTheme.textMuted)
+                .padding(.top, 2)
+        }
     }
     
     // MARK: - Approval Banner
@@ -213,6 +305,7 @@ struct ConversationDetailView: View {
 // MARK: - Message Bubble Component
 struct MessageBubbleView: View {
     let message: WitnessMessage
+    var onReplay: (() -> Void)? = nil
     @State private var didCopy = false
     
     var isUser: Bool { message.role == "user" }
@@ -242,24 +335,39 @@ struct MessageBubbleView: View {
                             .stroke(WitnessTheme.borderSubtle, lineWidth: 0.5)
                     )
                 
-                // Copy Action on Hover
+                // Copy & Repeat Actions on Assistant Message
                 if !isUser {
-                    Button(action: {
-                        let pb = NSPasteboard.general
-                        pb.clearContents()
-                        pb.setString(message.content, forType: .string)
-                        didCopy = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { didCopy = false }
-                    }) {
-                        HStack(spacing: 3) {
-                            Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 9))
-                            Text(didCopy ? "Copied" : "Copy")
-                                .font(.system(size: 9))
+                    HStack(spacing: 8) {
+                        Button(action: {
+                            let pb = NSPasteboard.general
+                            pb.clearContents()
+                            pb.setString(message.content, forType: .string)
+                            didCopy = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { didCopy = false }
+                        }) {
+                            HStack(spacing: 3) {
+                                Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 9))
+                                Text(didCopy ? "Copied" : "Copy")
+                                    .font(.system(size: 9))
+                            }
+                            .foregroundColor(WitnessTheme.textMuted)
                         }
-                        .foregroundColor(WitnessTheme.textMuted)
+                        .buttonStyle(.plain)
+                        
+                        if let replay = onReplay {
+                            Button(action: replay) {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "speaker.wave.1")
+                                        .font(.system(size: 9))
+                                    Text("Speak")
+                                        .font(.system(size: 9))
+                                }
+                                .foregroundColor(WitnessTheme.textMuted)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .buttonStyle(.plain)
                     .padding(.leading, 4)
                 }
             }
@@ -276,10 +384,14 @@ struct MessageBubbleView: View {
     }
 }
 
-// MARK: - Streaming Message Bubble
+// MARK: - Streaming Message Bubble with Real Elapsed-Time Indicator
 struct StreamingBubbleView: View {
     let currentText: String
     let status: String
+    let startTime: Date?
+    
+    @State private var elapsedSeconds: Double = 0.0
+    @State private var timer: Timer? = nil
     
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -291,9 +403,15 @@ struct StreamingBubbleView: View {
                 HStack(spacing: 8) {
                     ProgressView()
                         .scaleEffect(0.6)
+                    
                     Text(status.isEmpty ? "Synthesizing..." : status)
                         .font(.system(size: 11))
                         .foregroundColor(WitnessTheme.textMuted)
+                    
+                    // Real-time elapsed timer
+                    Text(String(format: "• %.1fs", elapsedSeconds))
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(WitnessTheme.cyanAccent)
                 }
                 
                 if !currentText.isEmpty {
@@ -314,6 +432,19 @@ struct StreamingBubbleView: View {
             }
             
             Spacer(minLength: 60)
+        }
+        .onAppear {
+            let start = startTime ?? Date()
+            elapsedSeconds = Date().timeIntervalSince(start)
+            timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
+                Task { @MainActor in
+                    elapsedSeconds = Date().timeIntervalSince(start)
+                }
+            }
+        }
+        .onDisappear {
+            timer?.invalidate()
+            timer = nil
         }
     }
 }

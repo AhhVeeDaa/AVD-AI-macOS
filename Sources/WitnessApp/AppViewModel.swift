@@ -74,6 +74,13 @@ final class AppViewModel: ObservableObject {
     @Published var activePredictions: [PredictiveItem] = []
     @Published var telemetryRecords: [TaskTelemetryRecord] = []
     
+    // External Model Interface & Pending Queue (v1.7.1 Refinement)
+    @Published var externalProviders: [ExternalModelProvider] = []
+    @Published var delegationAuditLogs: [DelegationAuditRecord] = []
+    @Published var pendingMessageQueue: [String] = []
+    
+    private let externalModelBridge = ExternalModelBridge.shared
+    
     private let constantComputing = ConstantComputingKernel.shared
     private let contextualKernel = ContextualKernel.shared
     private let predictiveEngine = PredictiveOperationsEngine.shared
@@ -178,6 +185,38 @@ final class AppViewModel: ObservableObject {
             activeTasksCount: self.tasks.filter { $0.status == .running }.count
         )
         refreshPredictions()
+        refreshExternalProviders()
+    }
+    
+    // MARK: - External Model Interface Methods
+    
+    func refreshExternalProviders() {
+        self.externalProviders = externalModelBridge.allProviders()
+        self.delegationAuditLogs = externalModelBridge.recentAuditLogs()
+    }
+    
+    func addExternalProvider(name: String, type: ToolSourceType, endpoint: String, model: String, apiKey: String, permissionProfile: DelegationPermissionProfile) {
+        var credKey = ""
+        if !apiKey.trimmingCharacters(in: .whitespaces).isEmpty {
+            credKey = "ext_prov_\(UUID().uuidString.prefix(8))"
+            _ = KeychainVaultService.shared.storeSecret(key: credKey, secret: apiKey)
+        }
+        let p = ExternalModelProvider(
+            name: name,
+            connectionType: type,
+            endpointURL: endpoint,
+            credentialKey: credKey,
+            selectedModel: model,
+            permissionProfile: permissionProfile,
+            supportedCapabilities: ["chat", "inference"]
+        )
+        externalModelBridge.registerProvider(p)
+        refreshExternalProviders()
+    }
+    
+    func removeExternalProvider(id: String) {
+        externalModelBridge.removeProvider(id: id)
+        refreshExternalProviders()
     }
     
     // MARK: - Constant Computing Methods
@@ -306,7 +345,13 @@ final class AppViewModel: ObservableObject {
     
     func sendMessage(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isStreaming else { return }
+        guard !trimmed.isEmpty else { return }
+        
+        // If already streaming, append to pendingMessageQueue so it never disappears
+        if isStreaming {
+            pendingMessageQueue.append(trimmed)
+            return
+        }
         
         let assessment = decisionLayer.assessTask(userQuery: trimmed)
         self.activeAgentAssessment = assessment
@@ -379,9 +424,16 @@ final class AppViewModel: ObservableObject {
                         }
                     }
                     self.refreshState()
+                    
+                    // Automatically process next message from queue if available
+                    if !self.pendingMessageQueue.isEmpty {
+                        let nextMsg = self.pendingMessageQueue.removeFirst()
+                        self.sendMessage(nextMsg)
+                    }
                 }
             }
         )
+        refreshState()
     }
     
     func stopGeneration() {
