@@ -150,6 +150,13 @@ public final class StudioRegistry: @unchecked Sendable {
         let q = query.lowercased()
         let list = allStudios()
         
+        // Check visual art & diffusion keywords
+        if q.contains("draw things") || q.contains("stable diffusion") || q.contains("art") || q.contains("painting") || q.contains("generate image") || q.contains("illustration") || q.contains("portrait") || q.contains("mochi") {
+            if let s = list.first(where: { $0.id == "visual_art" }) {
+                return (s, "Detected Draw Things / visual art diffusion request.")
+            }
+        }
+        
         // Check design specific keywords first (e.g. movie poster)
         if q.contains("poster") || q.contains("logo") || q.contains("typography") || q.contains("graphic") || q.contains("key art") {
             if let s = list.first(where: { $0.id == "design" }) {
@@ -199,6 +206,7 @@ public final class StudioRegistry: @unchecked Sendable {
     
     private func registerDefaultStudioInstances() {
         let defaultInstances: [WitnessStudio] = [
+            VisualArtDiffusionStudio.shared,
             CreativeFilmStudio.shared,
             MusicSoundtrackStudio.shared,
             DesignIdentityStudio.shared,
@@ -212,6 +220,7 @@ public final class StudioRegistry: @unchecked Sendable {
 
     private func registerDefaultStudios() {
         self.studios = [
+            VisualArtDiffusionStudio.shared.manifest,
             StudioManifest(
                 id: "creative",
                 name: "Creative & Film Studio",

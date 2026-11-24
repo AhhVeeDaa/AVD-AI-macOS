@@ -108,7 +108,7 @@ public final class DeviceDiscoveryService: @unchecked Sendable {
             }
         }
         
-        // 2. Discover Known Developer CLI Tools at fixed paths
+        // 2. Discover Known Developer CLI Tools & AI Engines at fixed paths
         let knownCLIs: [(id: String, name: String, path: String)] = [
             ("git", "Git Version Control", "/usr/bin/git"),
             ("swift", "Swift Compiler", "/usr/bin/swift"),
@@ -116,6 +116,9 @@ public final class DeviceDiscoveryService: @unchecked Sendable {
             ("python3", "Python 3 Runtime", "/usr/bin/python3"),
             ("brew", "Homebrew Package Manager", "/opt/homebrew/bin/brew"),
             ("node", "Node.js Runtime", "/opt/homebrew/bin/node"),
+            ("uv", "uv Fast Python Package Manager", "/Users/ahhveedaa/.local/bin/uv"),
+            ("ffmpeg", "FFmpeg Multimedia Encoder", "/opt/homebrew/bin/ffmpeg"),
+            ("ffprobe", "FFprobe Multimedia Stream Analyzer", "/opt/homebrew/bin/ffprobe"),
             ("docker", "Docker CLI", "/usr/local/bin/docker"),
             ("shortcuts", "macOS Shortcuts CLI", "/usr/bin/shortcuts"),
             ("osascript", "AppleScript & JXA Engine", "/usr/bin/osascript")
@@ -131,6 +134,32 @@ public final class DeviceDiscoveryService: @unchecked Sendable {
                 )
                 discovered.append(cap)
             }
+        }
+        
+        // 2b. Discover Local AI Art Generator Workspace & Draw Things App
+        let drawThingsApp = "/Applications/Draw Things.app"
+        if fm.fileExists(atPath: drawThingsApp) {
+            let bundle = Bundle(path: drawThingsApp)
+            let v = bundle?.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2024"
+            discovered.append(DiscoveredCapability(
+                id: "app:com.liuliu.draw-things",
+                name: "Draw Things (Apple Silicon Diffusion)",
+                category: .application,
+                pathOrEndpoint: drawThingsApp,
+                bundleIdentifier: "com.liuliu.draw-things",
+                version: v
+            ))
+        }
+
+        let aiArtGenWorkspace = fm.homeDirectoryForCurrentUser.appendingPathComponent("ai-art-generator").path
+        if fm.fileExists(atPath: aiArtGenWorkspace) {
+            discovered.append(DiscoveredCapability(
+                id: "workspace:ai-art-generator",
+                name: "Draw Things AI Art Generator Workspace",
+                category: .workspace,
+                pathOrEndpoint: aiArtGenWorkspace,
+                version: "1.0.0"
+            ))
         }
         
         // 3. Discover Local AI Inference Providers & Model Runtimes

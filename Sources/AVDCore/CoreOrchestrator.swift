@@ -166,6 +166,17 @@ public final class CoreOrchestrator: @unchecked Sendable {
         // Dynamic real-time system clock
         let temporalContext = SystemContextService.shared.getCurrentContext().promptDescription
         
+        // Active Discovered Device Capabilities (Applications, CLI tools, AI runtimes, Workspaces)
+        let activeCaps = DeviceDiscoveryService.shared.allCapabilities().filter { $0.isEnabled }
+        var capabilitiesPrompt = ""
+        if !activeCaps.isEmpty {
+            let capSummary = activeCaps.prefix(20).map { "• [\($0.category.rawValue)] \($0.name) (\($0.pathOrEndpoint))" }.joined(separator: "\n")
+            capabilitiesPrompt = "[DISCOVERED HOST CAPABILITIES (\(activeCaps.count) active)]\n" + capSummary
+            if activeCaps.count > 20 {
+                capabilitiesPrompt += "\n... and \(activeCaps.count - 20) more available capabilities."
+            }
+        }
+        
         // BM25/Lexical intelligent memory retrieval based on user query
         let memoryContext = memoryManager.retrieveRelevantContext(query: text, maxTokens: 800)
         
@@ -173,6 +184,9 @@ public final class CoreOrchestrator: @unchecked Sendable {
         let toolPrompt = toolRegistry.generateToolPrompt()
         
         var fullSystemInstruction = systemPrompt + "\n\n" + temporalContext
+        if !capabilitiesPrompt.isEmpty {
+            fullSystemInstruction += "\n\n" + capabilitiesPrompt
+        }
         if !memoryContext.isEmpty {
             fullSystemInstruction += "\n\n" + memoryContext
         }

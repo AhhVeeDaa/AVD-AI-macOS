@@ -50,4 +50,27 @@ final class VoiceAndTemporalTests: XCTestCase {
         bridge.removeProvider(id: String(providerId))
         XCTAssertNil(bridge.provider(byId: String(providerId)), "Removed provider must be gone")
     }
+
+    // MARK: - 4. Discovered Capabilities & Visual Art Studio Tests
+
+    func testDiscoveredCapabilitiesAndVisualArtStudio() async throws {
+        // 1. Device Discovery
+        let discovery = DeviceDiscoveryService.shared
+        let caps = await discovery.performDiscovery()
+        XCTAssertFalse(caps.isEmpty, "Discovery should find local apps or CLI tools")
+        
+        // 2. Visual Art & Diffusion Studio
+        let studios = StudioRegistry.shared.allStudios()
+        XCTAssertTrue(studios.contains(where: { $0.id == "visual_art" }), "Visual Art & Diffusion Studio should be registered")
+        
+        // 3. Tool Registry
+        let tools = ToolRegistry.shared.allTools()
+        XCTAssertTrue(tools.contains(where: { $0.id == "list_discovered_capabilities" }))
+        XCTAssertTrue(tools.contains(where: { $0.id == "draw_things_art_generate" }))
+        
+        // 4. Intent routing
+        let route = StudioRegistry.shared.routeIntent(query: "generate a painting with Draw Things in Renaissance style")
+        XCTAssertNotNil(route)
+        XCTAssertEqual(route?.studio.id, "visual_art")
+    }
 }

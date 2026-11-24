@@ -197,6 +197,40 @@ struct CapabilityCardView: View {
             
             Spacer()
             
+            // Direct Quick Action (Open / Reveal / Launch)
+            if item.category == .application {
+                Button(action: {
+                    if let bundleId = item.bundleIdentifier,
+                       let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+                        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+                    } else {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: item.pathOrEndpoint))
+                    }
+                }) {
+                    Text("Launch")
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(WitnessTheme.cyanAccent.opacity(0.15))
+                        .foregroundColor(WitnessTheme.cyanAccent)
+                        .cornerRadius(5)
+                }
+                .buttonStyle(.plain)
+            } else if item.category == .workspace {
+                Button(action: {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: item.pathOrEndpoint))
+                }) {
+                    Text("Open Folder")
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.blue.opacity(0.15))
+                        .foregroundColor(Color.blue)
+                        .cornerRadius(5)
+                }
+                .buttonStyle(.plain)
+            }
+            
             // Enable / Disable Toggle
             Toggle("", isOn: Binding(
                 get: { item.isEnabled },
