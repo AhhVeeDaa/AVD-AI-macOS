@@ -25,6 +25,7 @@ final class AppViewModel: ObservableObject {
     @Published var host: String = "127.0.0.1"
     @Published var portString: String = "11434"
     @Published var modelName: String = "qwen3.5:4b"
+    @Published var localMLXModels: [LocalMLXModel] = []
     @Published var temperature: Double = 0.7
     @Published var useRuntimeKernel: Bool = true
     
@@ -35,6 +36,11 @@ final class AppViewModel: ObservableObject {
     // Governed Agency & Tools
     @Published var registeredTools: [ToolDefinition] = []
     @Published var pendingToolAction: PendingToolAction? = nil
+    @Published var runRecords: [WitnessRunRecord] = []
+    @Published var currentRunID: UUID? = nil
+    @Published var isRunPaused: Bool = false
+    @Published var diagnosticEntries: [DiagnosticEntry] = []
+    @Published var isRunningDiagnostics: Bool = false
     
     // Memory
     @Published var memoryItems: [MemoryItem] = []
@@ -97,6 +103,8 @@ final class AppViewModel: ObservableObject {
     private let modelRegistry = ModelRegistry.shared
     private let studioRegistry = StudioRegistry.shared
     private let notificationService = WitnessNotificationService.shared
+    private let runJournal = RunJournal.shared
+    private var runAssetBaseline: [UUID: Set<UUID>] = [:]
     
     init() {
         seedDefaultExtensionsIfNeeded()
@@ -149,6 +157,8 @@ final class AppViewModel: ObservableObject {
     }
     
     func refreshState() {
+        self.localMLXModels = LocalMLXModelCatalog.discover()
+        self.runRecords = runJournal.all()
         if conversationSearchQuery.isEmpty {
             self.sessions = orchestrator.getSessions()
         self.studios = studioRegistry.allStudios()
@@ -343,7 +353,7 @@ final class AppViewModel: ObservableObject {
         refreshState()
     }
     
-    func sendMessage(_ text: String) {
+    func sendMessage(_ text: String, retryingCreationKey: String? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         
@@ -352,25 +362,25 @@ final class AppViewModel: ObservableObject {
             pendingMessageQueue.append(trimmed)
             return
         }
+        if pendingToolAction != nil {
+            pendingMessageQueue.append(trimmed)
+            statusMessage = "Queued until the pending approval is resolved"
+            return
+        }
         
         let assessment = decisionLayer.assessTask(userQuery: trimmed)
         self.activeAgentAssessment = assessment
+        let creationPlan = CreationPlanner.plan(for: trimmed, idempotencyKey: retryingCreationKey ?? UUID().uuidString)
         
-        // Check if query should route to a specialized Studio
-        if let route = studioRegistry.routeIntent(query: trimmed) {
-            let task = StudioTaskRecord(
-                name: "Studio Route: \(route.studio.name)",
-                studioId: route.studio.id,
-                conversationId: activeSession?.id,
-                status: .running,
-                statusDescription: route.rationale
-            )
-            studioRegistry.recordTask(task)
-            self.tasks = studioRegistry.allTasks()
-        }
-
         isStreaming = true
         generationStartTime = Date()
+        let runID = runJournal.start(prompt: trimmed, creationKey: creationPlan?.idempotencyKey)
+        currentRunID = runID
+        isRunPaused = false
+        let knownAssets = studioRegistry.allAssets()
+        let reusableKeys = creationPlan.map { [$0.idempotencyKey, $0.idempotencyKey + "-source"] } ?? []
+        runAssetBaseline[runID] = Set(knownAssets.filter { !reusableKeys.contains($0.metadata["CreationKey"] ?? "") }.map(\.id))
+        runRecords = runJournal.all()
         currentStreamingText = ""
         statusMessage = "Witness (\(assessment.recommendedAgentRole.rawValue)) contemplating..."
         
@@ -393,12 +403,18 @@ final class AppViewModel: ObservableObject {
             onToolActionProposed: { [weak self] action in
                 Task { @MainActor [weak self] in
                     self?.pendingToolAction = action
+                    if let id = self?.currentRunID {
+                        self?.runJournal.update(id, status: .waitingForApproval,
+                                                phase: "Waiting for approval: \(action.toolName)")
+                        self?.runRecords = self?.runJournal.all() ?? []
+                    }
                 }
             },
             onComplete: { [weak self] result in
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
                     self.isStreaming = false
+                    self.isRunPaused = false
                     self.currentStreamingText = ""
                     if self.voiceEnabled || self.activeInteractionMode == .presence {
                         self.voiceManager.finishStreamingSpeech()
@@ -408,7 +424,20 @@ final class AppViewModel: ObservableObject {
                     }
                     switch result {
                     case .success(let reply):
-                        self.statusMessage = ""
+                        let waiting = self.pendingToolAction != nil || reply.localizedCaseInsensitiveContains("waiting for approval")
+                        self.statusMessage = waiting ? "Waiting for your approval" : ""
+                        if let id = self.currentRunID {
+                            let newAssets = self.studioRegistry.allAssets().filter { !self.runAssetBaseline[id, default: []].contains($0.id) }
+                            let paths = newAssets.map(\.filePath)
+                            if waiting {
+                                self.runJournal.update(id, status: .waitingForApproval, phase: "Waiting for approval", artifactPaths: paths)
+                            } else {
+                                self.runJournal.update(id, status: .completed, phase: "Delivered", artifactPaths: paths, finish: true)
+                                self.currentRunID = nil
+                                self.runAssetBaseline.removeValue(forKey: id)
+                            }
+                            self.runRecords = self.runJournal.all()
+                        }
                         self.notificationService.notifyResponseCompleted(
                             title: self.activeSession?.title ?? "Conversation",
                             preview: reply
@@ -422,6 +451,15 @@ final class AppViewModel: ObservableObject {
                         if self.activeInteractionMode == .presence {
                             self.voiceManager.presenceState = .error
                         }
+                        if let id = self.currentRunID {
+                            let cancelled = err is CancellationError
+                            self.runJournal.update(id, status: cancelled ? .cancelled : .failed,
+                                                   phase: cancelled ? "Stopped by user" : "Run failed",
+                                                   error: cancelled ? nil : err.localizedDescription, finish: true)
+                            self.currentRunID = nil
+                            self.runAssetBaseline.removeValue(forKey: id)
+                            self.runRecords = self.runJournal.all()
+                        }
                     }
                     self.refreshState()
                     
@@ -430,6 +468,14 @@ final class AppViewModel: ObservableObject {
                         let nextMsg = self.pendingMessageQueue.removeFirst()
                         self.sendMessage(nextMsg)
                     }
+                }
+                },
+            onProgress: { [weak self] phase in
+                Task { @MainActor [weak self] in
+                    guard let self, let id = self.currentRunID else { return }
+                    self.statusMessage = phase
+                    self.runJournal.update(id, status: .running, phase: phase)
+                    self.runRecords = self.runJournal.all()
                 }
             }
         )
@@ -444,7 +490,59 @@ final class AppViewModel: ObservableObject {
             lastResponseDuration = Date().timeIntervalSince(start)
         }
         statusMessage = "Interrupted by user"
+        isRunPaused = false
+        if let id = currentRunID {
+            runJournal.update(id, status: .cancelled, phase: "Stopped by user", finish: true)
+            currentRunID = nil
+            runAssetBaseline.removeValue(forKey: id)
+            runRecords = runJournal.all()
+        }
         refreshState()
+    }
+
+    func cancelCurrentRun() {
+        if pendingToolAction != nil {
+            rejectPendingAction()
+        } else {
+            stopGeneration()
+        }
+    }
+
+    func toggleRunPause() {
+        guard let id = currentRunID else { return }
+        if isRunPaused {
+            orchestrator.resumeActiveRun()
+            isRunPaused = false
+            statusMessage = "Resuming run…"
+            runJournal.update(id, status: .running, phase: "Resumed")
+        } else {
+            orchestrator.pauseActiveRun()
+            isRunPaused = true
+            statusMessage = "Paused after current step"
+            runJournal.update(id, status: .running, phase: "Paused after current step; resume to continue")
+        }
+        runRecords = runJournal.all()
+    }
+
+    func retryRun(_ run: WitnessRunRecord) {
+        guard !run.prompt.isEmpty else { return }
+        guard !isStreaming, pendingToolAction == nil else {
+            statusMessage = "Finish or stop the current run before retrying this one"
+            return
+        }
+        sendMessage(run.prompt, retryingCreationKey: run.creationKey)
+    }
+
+    func runSystemDiagnostics() {
+        guard !isRunningDiagnostics else { return }
+        isRunningDiagnostics = true
+        Task {
+            let entries = await SystemDiagnosticsService.shared.runFullDiagnostic()
+            await MainActor.run {
+                self.diagnosticEntries = entries
+                self.isRunningDiagnostics = false
+            }
+        }
     }
     
     func regenerateLastResponse() {
@@ -487,9 +585,17 @@ final class AppViewModel: ObservableObject {
     func approvePendingAction() {
         guard let action = pendingToolAction else { return }
         self.pendingToolAction = nil
+        self.isStreaming = true
+        self.currentStreamingText = ""
+        self.generationStartTime = Date()
+        self.statusMessage = "Running \(action.toolName) until it finishes…"
         Task {
-            _ = await orchestrator.executePendingAction(action)
+            let result = await orchestrator.executePendingAction(action)
             await MainActor.run {
+                if self.isStreaming {
+                    self.isStreaming = false
+                    self.statusMessage = result.success ? "Command completed" : "Command failed: \(result.error ?? "see output")"
+                }
                 self.refreshState()
             }
         }
@@ -499,7 +605,17 @@ final class AppViewModel: ObservableObject {
         guard let action = pendingToolAction else { return }
         self.pendingToolAction = nil
         _ = permissionEngine.evaluate(actionTier: .prohibited, description: "User declined tool proposal: \(action.toolName)")
+        if let id = currentRunID {
+            runJournal.update(id, status: .cancelled, phase: "Approval declined; run cancelled", finish: true)
+            currentRunID = nil
+            runAssetBaseline.removeValue(forKey: id)
+            runRecords = runJournal.all()
+        }
         refreshState()
+        if !pendingMessageQueue.isEmpty {
+            let nextMessage = pendingMessageQueue.removeFirst()
+            sendMessage(nextMessage)
+        }
     }
     
     // MARK: - Memory Vault Actions

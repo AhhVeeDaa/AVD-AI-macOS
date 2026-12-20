@@ -12,6 +12,9 @@ public final class StudioRegistry: @unchecked Sendable {
     private var projects: [StudioProject] = []
     private var tasks: [StudioTaskRecord] = []
     private var studioInstances: [String: WitnessStudio] = [:]
+    private var assetRegistryURL: URL {
+        WitnessPaths.applicationSupport.appendingPathComponent("asset_registry.json")
+    }
     
     private init() {
         registerDefaultStudioInstances()
@@ -102,8 +105,17 @@ public final class StudioRegistry: @unchecked Sendable {
     
     public func recordAsset(_ asset: UnifiedAsset) {
         queue.async(flags: .barrier) {
+            self.assets.removeAll { $0.id == asset.id || $0.filePath == asset.filePath }
             self.assets.insert(asset, at: 0)
+            self.persistAssets()
         }
+    }
+
+    private func persistAssets() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(assets) else { return }
+        try? data.write(to: assetRegistryURL, options: .atomic)
     }
     
     // MARK: - Projects
@@ -378,6 +390,11 @@ public final class StudioRegistry: @unchecked Sendable {
     }
     
     private func registerDefaultAssets() {
+        if let data = try? Data(contentsOf: assetRegistryURL),
+           let saved = try? JSONDecoder().decode([UnifiedAsset].self, from: data) {
+            self.assets = saved.filter { FileManager.default.fileExists(atPath: $0.filePath) }
+            return
+        }
         // Assets from Integrated Production Test
         let testAssets = [
             UnifiedAsset(
@@ -432,7 +449,7 @@ public final class StudioRegistry: @unchecked Sendable {
             )
         ]
 
-        self.assets = testAssets + [
+        self.assets = (testAssets + [
             UnifiedAsset(
                 name: "THE LAST SIGNAL — Master Cut",
                 type: .video,
@@ -478,7 +495,34 @@ public final class StudioRegistry: @unchecked Sendable {
                 metadata: ["Format": "Markdown", "Words": "2,450"],
                 tags: ["Dossier", "Screenplay", "Manifest"]
             )
-        ]
+        ]).filter { FileManager.default.fileExists(atPath: $0.filePath) }
+        discoverExistingGeneratedAssets()
+        persistAssets()
+    }
+
+    private func discoverExistingGeneratedAssets() {
+        let roots = [WitnessPaths.assets.appendingPathComponent("Generated", isDirectory: true),
+                     WitnessPaths.assets.appendingPathComponent("art", isDirectory: true)]
+        let knownPaths = Set(assets.map(\.filePath))
+        for root in roots {
+            guard let files = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else { continue }
+            for url in files where !knownPaths.contains(url.path) {
+                let ext = url.pathExtension.lowercased()
+                let type: AssetType
+                switch ext {
+                case "png", "jpg", "jpeg", "webp": type = .image
+                case "mp4", "mov", "m4v": type = .video
+                case "wav", "mp3", "m4a", "flac": type = .audio
+                case "md", "txt", "pdf", "json", "html", "csv": type = .document
+                case "swift", "py", "js", "ts", "css": type = .code
+                default: continue
+                }
+                let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                assets.append(UnifiedAsset(name: url.deletingPathExtension().lastPathComponent, type: type,
+                                           studioId: "local", filePath: url.path, fileSizeBytes: Int64(bytes),
+                                           metadata: ["Imported": "Discovered from Witness assets folder"], tags: ["Local", "Generated"]))
+            }
+        }
     }
     
     private func registerDefaultProjects() {

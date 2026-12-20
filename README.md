@@ -29,15 +29,18 @@ Witness is built on three principles:
 | macOS | 14.0 (Sonoma) |
 | Architecture | Apple Silicon (M-series) |
 | RAM | 8 GB (16 GB recommended) |
-| Disk | 500 MB + model storage |
-| Ollama | Latest (https://ollama.com) |
-| Model | `qwen3.5:4b` (default) |
+| Disk | 500 MB + selected model storage |
+| Model backend | In-app MLX, Ollama, LM Studio, or compatible OpenAI endpoint |
 
 ---
 
 ## Quick Start
 
-### 1. Install Ollama
+### 1. Choose a local model backend
+
+Witness can run quantized MLX models directly on Apple Silicon, without a separate model server. In Settings → Model & Backend, select **On-device MLX** and enter a Hugging Face MLX model ID such as `mlx-community/Qwen3-4B-4bit`. Witness downloads it the first time you send a message and caches it for later use (the example model is about 2.26 GB).
+
+Ollama remains an option if you already use it:
 
 ```bash
 brew install ollama
@@ -127,8 +130,7 @@ swift test --filter EndToEndOrchestratorTests
 ## Limitations
 
 - **Not notarized.** Ad-hoc signed only. First launch requires right-click → Open.
-- **Ollama required.** The app will not function without a running Ollama instance.
-- **No cloud fallback.** If Ollama is not running, inference is unavailable by design.
+- **No cloud fallback.** Inference stays local. Direct MLX model downloads require an internet connection the first time; Ollama and LM Studio require their local server to be running.
 - **Apple Silicon only.** Intel Macs are not supported.
 - **macOS 14+ only.** Older versions are not supported.
 

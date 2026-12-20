@@ -16,6 +16,7 @@ struct MainWindowView: View {
         case chat = "Conversation"
         case constant = "Constant Computing"
         case activity = "Activity Centre"
+        case diagnostics = "Diagnostics"
         
         // Workspaces
         case studios = "Studios"
@@ -36,6 +37,7 @@ struct MainWindowView: View {
             case .chat: return "bubble.left.and.bubble.right"
             case .constant: return "infinity"
             case .activity: return "chart.bar.doc.horizontal"
+            case .diagnostics: return "stethoscope"
             case .studios: return "square.grid.2x2"
             case .studio: return "film"
             case .assets: return "folder"
@@ -117,7 +119,7 @@ struct MainWindowView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     // Intelligence Group
-                    navigationGroup(title: "Intelligence", tabs: [.chat, .constant, .activity])
+                    navigationGroup(title: "Intelligence", tabs: [.chat, .constant, .activity, .diagnostics])
                     
                     // Workspaces Group
                     navigationGroup(title: "Workspaces", tabs: [.studios, .studio, .assets])
@@ -260,6 +262,8 @@ struct MainWindowView: View {
             ConstantComputingView(vm: vm)
         case .activity:
             TaskActivityCenterView(vm: vm)
+        case .diagnostics:
+            DiagnosticsView(vm: vm)
         case .studios:
             StudiosEcosystemView(vm: vm)
         case .studio:

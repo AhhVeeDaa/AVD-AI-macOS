@@ -168,7 +168,7 @@ struct OnboardingView: View {
                 .font(.system(size: 18, weight: .bold))
                 .foregroundColor(WitnessTheme.textPrimary)
 
-            Text("Witness connects to local model backends such as Ollama or compatible OpenAI endpoints.")
+            Text("Run an MLX model directly on this Apple Silicon Mac, or connect to Ollama, LM Studio, or another compatible local endpoint.")
                 .font(.system(size: 12))
                 .foregroundColor(WitnessTheme.textSecondary)
 
@@ -204,10 +204,10 @@ struct OnboardingView: View {
 
             if !vm.isConnected {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("💡 How to connect Ollama:")
+                    Text("💡 Start without a separate model server:")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(WitnessTheme.cyanAccent)
-                    Text("1. Install Ollama from https://ollama.com\n2. Open Terminal and run: `ollama run qwen2.5:7b` (or llama3.2)\n3. Click 'Test Connection' above. You can also skip and configure later in Engine & Models.")
+                    Text("In Settings → Model & Backend, choose On-device MLX and enter `mlx-community/Qwen3-4B-4bit`. Witness downloads and caches the model the first time you chat. You can also use Ollama or LM Studio if you prefer.")
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundColor(WitnessTheme.textSecondary)
                         .lineSpacing(2)

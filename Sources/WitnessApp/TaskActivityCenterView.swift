@@ -8,6 +8,8 @@ import AVDCore
 struct TaskActivityCenterView: View {
     @ObservedObject var vm: AppViewModel
     @State private var filterStatus: TaskStatus? = nil
+    @State private var pendingRerun: WitnessRunRecord?
+    @State private var showRerunConfirmation = false
     
     var filteredTasks: [StudioTaskRecord] {
         vm.tasks.filter { task in
@@ -30,11 +32,12 @@ struct TaskActivityCenterView: View {
                 .background(WitnessTheme.borderSubtle)
             
             // Task List
-            if filteredTasks.isEmpty {
+            if filteredTasks.isEmpty && vm.runRecords.isEmpty {
                 emptyState
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 8) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        if !vm.runRecords.isEmpty { runHistorySection }
                         ForEach(filteredTasks) { task in
                             taskRow(task)
                         }
@@ -44,6 +47,15 @@ struct TaskActivityCenterView: View {
             }
         }
         .background(WitnessTheme.bgDeep)
+        .alert("Rerun this prompt?", isPresented: $showRerunConfirmation) {
+            Button("Rerun") {
+                if let pendingRerun { vm.retryRun(pendingRerun) }
+                pendingRerun = nil
+            }
+            Button("Cancel", role: .cancel) { pendingRerun = nil }
+        } message: {
+            Text("This starts a fresh run and may repeat commands or other actions from the earlier run.")
+        }
     }
     
     private var headerBar: some View {
@@ -58,6 +70,17 @@ struct TaskActivityCenterView: View {
             }
             
             Spacer()
+
+            if vm.currentRunID != nil {
+                Button(vm.isRunPaused ? "Resume" : "Pause", systemImage: vm.isRunPaused ? "play.fill" : "pause.fill") {
+                    vm.toggleRunPause()
+                }
+                .buttonStyle(.bordered)
+                .help("Hold the workflow after its current model or command step completes")
+                Button("Stop run", systemImage: "stop.fill") { vm.cancelCurrentRun() }
+                    .buttonStyle(.bordered)
+                    .tint(WitnessTheme.redAlert)
+            }
             
             Button(action: { vm.refreshState() }) {
                 Image(systemName: "arrow.clockwise")
@@ -94,6 +117,70 @@ struct TaskActivityCenterView: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 8)
         .background(WitnessTheme.bgSurface.opacity(0.5))
+    }
+
+    private var runHistorySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("PROMPT RUNS")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundColor(WitnessTheme.textMuted)
+            ForEach(vm.runRecords.prefix(30)) { run in
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Circle().fill(runColor(run.status)).frame(width: 7, height: 7).padding(.top, 4)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(run.prompt).font(.system(size: 11, weight: .medium)).foregroundColor(WitnessTheme.textPrimary).lineLimit(2)
+                            Text("\(run.status.rawValue) · \(run.phase)").font(.system(size: 10)).foregroundColor(runColor(run.status))
+                            Text(run.startedAt.formatted(date: .abbreviated, time: .shortened)).font(.system(size: 9)).foregroundColor(WitnessTheme.textMuted)
+                        }
+                        Spacer()
+                        if run.status == .interrupted || run.status == .failed || run.status == .cancelled {
+                            if run.creationKey != nil {
+                                Button("Retry") { vm.retryRun(run) }.buttonStyle(.bordered).controlSize(.small)
+                            } else {
+                                Button("Rerun…") {
+                                    pendingRerun = run
+                                    showRerunConfirmation = true
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    if let error = run.error {
+                        Text(error).font(.system(size: 10)).foregroundColor(WitnessTheme.redAlert).textSelection(.enabled)
+                    }
+                    ForEach(run.artifactPaths, id: \.self) { path in
+                        Button {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                        } label: {
+                            Label(URL(fileURLWithPath: path).lastPathComponent, systemImage: "doc.text")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .buttonStyle(.link)
+                    }
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(WitnessTheme.bgSurface)
+                .cornerRadius(7)
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(WitnessTheme.borderSubtle, lineWidth: 0.5))
+            }
+            if !filteredTasks.isEmpty {
+                Text("TOOL ACTIVITY").font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundColor(WitnessTheme.textMuted).padding(.top, 8)
+            }
+        }
+    }
+
+    private func runColor(_ status: WitnessRunStatus) -> Color {
+        switch status {
+        case .running: return WitnessTheme.cyanAccent
+        case .waitingForApproval: return WitnessTheme.amberAccent
+        case .completed: return WitnessTheme.emeraldSignal
+        case .failed: return WitnessTheme.redAlert
+        case .cancelled, .interrupted: return WitnessTheme.amberAccent
+        }
     }
     
     private func filterPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {

@@ -91,12 +91,61 @@ struct SettingsView: View {
             
             Picker("Provider", selection: $vm.selectedProvider) {
                 ForEach(ModelProviderType.allCases, id: \.self) { p in
-                    Text(p.rawValue).tag(p)
+                    Text(providerTitle(p)).tag(p)
                 }
             }
             .pickerStyle(.segmented)
             
-            HStack(spacing: 12) {
+            if vm.selectedProvider == .mlx {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Downloaded model or Hugging Face MLX model ID")
+                        .font(.caption)
+                        .foregroundColor(WitnessTheme.textMuted)
+                    TextField("mlx-community/Qwen3-4B-4bit", text: $vm.modelName)
+                        .textFieldStyle(.roundedBorder)
+                    Text(vm.modelName.hasPrefix("/")
+                         ? "Runs this downloaded checkpoint directly on your Mac; no server or download is needed."
+                         : "Runs directly on this Mac. This model downloads on first use and is cached for later chats.")
+                        .font(.system(size: 11))
+                        .foregroundColor(WitnessTheme.textMuted)
+                    if let selected = vm.localMLXModels.first(where: { $0.path == vm.modelName }) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(selected.architecture).font(.system(size: 11, weight: .medium)).foregroundColor(WitnessTheme.textPrimary)
+                            HStack(spacing: 14) {
+                                Label(selected.sizeDescription, systemImage: "internaldrive")
+                                Label(selected.quantization, systemImage: "square.stack.3d.up")
+                                if let context = selected.contextLength { Label("\(context.formatted()) context", systemImage: "text.alignleft") }
+                            }
+                            .font(.system(size: 10)).foregroundColor(WitnessTheme.textSecondary)
+                            Text("Location: \(selected.path)")
+                                .font(.system(size: 9, design: .monospaced)).foregroundColor(WitnessTheme.textMuted)
+                                .textSelection(.enabled).lineLimit(2)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(WitnessTheme.bgSurface)
+                        .cornerRadius(6)
+                    }
+                    if !vm.localMLXModels.isEmpty {
+                        HStack {
+                            Picker("Downloaded MLX models", selection: $vm.modelName) {
+                                ForEach(vm.localMLXModels) { model in
+                                    Text(model.displayName).tag(model.path)
+                                }
+                            }
+                            Button("Rescan") {
+                                vm.localMLXModels = LocalMLXModelCatalog.discover()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    } else {
+                        Text("No downloaded MLX language models found in LM Studio or the Hugging Face cache.")
+                            .font(.system(size: 11))
+                            .foregroundColor(WitnessTheme.amberAccent)
+                    }
+                }
+            } else {
+              HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Host").font(.caption).foregroundColor(WitnessTheme.textMuted)
                     TextField("Host", text: $vm.host)
@@ -115,6 +164,7 @@ struct SettingsView: View {
                     TextField("Model", text: $vm.modelName)
                         .textFieldStyle(.roundedBorder)
                 }
+              }
             }
             
             VStack(alignment: .leading, spacing: 4) {
@@ -140,6 +190,20 @@ struct SettingsView: View {
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(vm.isConnected ? WitnessTheme.emeraldSignal : WitnessTheme.amberAccent)
             }
+        }
+        .onChange(of: vm.selectedProvider) { _, provider in
+            if provider == .mlx && !vm.localMLXModels.contains(where: { $0.path == vm.modelName }) {
+                vm.modelName = vm.localMLXModels.first?.path ?? "mlx-community/Qwen3-4B-4bit"
+            }
+        }
+    }
+
+    private func providerTitle(_ provider: ModelProviderType) -> String {
+        switch provider {
+        case .ollama: return "Ollama"
+        case .lmstudio: return "LM Studio"
+        case .custom: return "OpenAI API"
+        case .mlx: return "On-device MLX"
         }
     }
     

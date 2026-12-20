@@ -50,6 +50,20 @@ public final class CoreOrchestrator: @unchecked Sendable {
     private let toolRegistry = ToolRegistry.shared
     private let studioRegistry = StudioRegistry.shared
     private var activeStreamTask: Task<Void, Never>? = nil
+    private var activeToolTask: Task<ToolExecutionResult, Never>? = nil
+    private var activeToolTaskID: UUID?
+    private var runPaused = false
+    private var pendingToolWorkflows: [UUID: PendingToolWorkflow] = [:]
+
+    private struct PendingToolWorkflow: @unchecked Sendable {
+        let contextMessages: [ChatMessagePayload]
+        let originalReply: String
+        let toolCallCount: Int
+        let lastToolSignature: String
+        let onToken: @Sendable (String) -> Void
+        let onToolActionProposed: (@Sendable (PendingToolAction) -> Void)?
+        let onComplete: @Sendable (Result<String, Error>) -> Void
+    }
     
     public init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -122,8 +136,29 @@ public final class CoreOrchestrator: @unchecked Sendable {
     
     public func cancelActiveStream() {
         queue.async(flags: .barrier) {
+            self.runPaused = false
             self.activeStreamTask?.cancel()
             self.activeStreamTask = nil
+            self.activeToolTask?.cancel()
+            self.activeToolTask = nil
+            self.activeToolTaskID = nil
+        }
+    }
+
+    /// Pauses model/workflow transitions. A command already running is allowed to
+    /// finish; the workflow waits before requesting the next model step.
+    public func pauseActiveRun() {
+        queue.sync(flags: .barrier) { self.runPaused = true }
+    }
+
+    public func resumeActiveRun() {
+        queue.sync(flags: .barrier) { self.runPaused = false }
+    }
+
+    private func waitIfPaused() async throws {
+        while queue.sync(flags: .barrier, execute: { runPaused }) {
+            try Task.checkCancellation()
+            try await Task.sleep(for: .milliseconds(200))
         }
     }
 
@@ -132,8 +167,10 @@ public final class CoreOrchestrator: @unchecked Sendable {
         useRuntimeKernel: Bool = true,
         onToken: @escaping @Sendable (String) -> Void,
         onToolActionProposed: (@Sendable (PendingToolAction) -> Void)? = nil,
-        onComplete: @escaping @Sendable (Result<String, Error>) -> Void
+        onComplete: @escaping @Sendable (Result<String, Error>) -> Void,
+        onProgress: (@Sendable (String) -> Void)? = nil
     ) {
+        queue.sync(flags: .barrier) { runPaused = false }
         // Enforce permissions: processing dialogue is ASSIST tier
         guard permissionEngine.evaluate(actionTier: .assist, description: "Process user query and generate response") else {
             let deniedMsg = "Action was prevented by active permission level (\(permissionEngine.currentTier.rawValue))."
@@ -211,6 +248,11 @@ public final class CoreOrchestrator: @unchecked Sendable {
         // Stream from Model Router
         let task = Task { [weak self] in
             guard let self = self else { return }
+            if let plan = CreationPlanner.plan(for: text) {
+                await self.executePlannedCreation(plan, contextMessages: payloads, onToken: onToken,
+                                                  onComplete: onComplete, onProgress: onProgress)
+                return
+            }
             var fullAssistantReply = ""
             do {
                 let stream = self.modelRouter.streamResponse(messages: payloads)
@@ -219,8 +261,8 @@ public final class CoreOrchestrator: @unchecked Sendable {
                         break
                     }
                     fullAssistantReply += token
-                    onToken(token)
                 }
+                try await self.waitIfPaused()
                 
                 if Task.isCancelled {
                     if !fullAssistantReply.isEmpty {
@@ -235,12 +277,18 @@ public final class CoreOrchestrator: @unchecked Sendable {
                     await self.handleToolCall(
                         action: toolAction,
                         originalReply: fullAssistantReply,
+                        contextMessages: payloads,
                         onToken: onToken,
                         onProposed: onToolActionProposed,
                         onComplete: onComplete
                     )
                     return
                 }
+
+                // Tool instructions are generated in-band by local models. Keep the
+                // response buffered until parsing finishes so a tool_call envelope
+                // is never shown to the user as ordinary assistant text.
+                onToken(fullAssistantReply)
                 
                 // Regular response completion
                 self.recordAssistantMessage(fullAssistantReply)
@@ -265,55 +313,221 @@ public final class CoreOrchestrator: @unchecked Sendable {
         }
     }
     
+    private func executePlannedCreation(
+        _ plan: CreationPlan,
+        contextMessages: [ChatMessagePayload],
+        onToken: @escaping @Sendable (String) -> Void,
+        onComplete: @escaping @Sendable (Result<String, Error>) -> Void,
+        onProgress: (@Sendable (String) -> Void)?
+    ) async {
+        let reusable = CreativeArtifactGenerator.existingAsset(for: plan.idempotencyKey)
+        if let reusable {
+            let message = "Reused the finished artifact from this matching request:\n\(reusable.filePath)"
+            recordAssistantMessage(message)
+            onToken(message)
+            onComplete(.success(message))
+            return
+        }
+
+        let taskID = UUID()
+        studioRegistry.recordTask(StudioTaskRecord(id: taskID, name: "Create \(plan.kind.rawValue.capitalized)",
+                                                   studioId: "creation_planner", status: .running, progress: 0.05,
+                                                   statusDescription: "Checking the required local tools"))
+        do {
+            try Task.checkCancellation()
+            onProgress?("Checking local creation tools…")
+            var output = ""
+            switch plan.kind {
+            case .image:
+                guard await DrawThingsImageGenerator.apiIsReady() else {
+                    throw NSError(domain: "Witness.CreationPlanner", code: 503,
+                                  userInfo: [NSLocalizedDescriptionKey: "Image creation needs the Draw Things local HTTP API. Open Draw Things and enable its API server on localhost port 7860, then retry."])
+                }
+                onProgress?("Generating the image with Draw Things…")
+                output = try await runPlannedTool("draw_things_art_generate", args: [
+                    "prompt": plan.prompt, "width": 768, "height": 768, "idempotency_key": plan.idempotencyKey
+                ])
+                try await waitIfPaused()
+            case .video:
+                var source = CreativeArtifactGenerator.existingAsset(for: plan.idempotencyKey + "-source")
+                let imageBackendReady = source != nil ? true : await DrawThingsImageGenerator.apiIsReady()
+                guard imageBackendReady else {
+                    throw NSError(domain: "Witness.CreationPlanner", code: 503,
+                                  userInfo: [NSLocalizedDescriptionKey: "A prompt-only motion film needs Draw Things to make its source image. Enable its local HTTP API on port 7860, then retry. Existing Witness images can be animated directly from the Creative Studio."])
+                }
+                guard GovernedCommandRunner.executableURL(named: "ffmpeg") != nil else {
+                    throw NSError(domain: "Witness.CreationPlanner", code: 404, userInfo: [NSLocalizedDescriptionKey: "FFmpeg is needed to render the MP4. Install FFmpeg and retry."])
+                }
+                onProgress?("Generating the film’s source image…")
+                if source == nil {
+                    _ = try await runPlannedTool("draw_things_art_generate", args: [
+                        "prompt": "Cinematic storyboard still for: \(plan.prompt)", "width": 1024, "height": 576,
+                        "idempotency_key": plan.idempotencyKey + "-source"
+                    ])
+                    source = CreativeArtifactGenerator.existingAsset(for: plan.idempotencyKey + "-source")
+                    try await waitIfPaused()
+                }
+                guard let source else {
+                    throw NSError(domain: "Witness.CreationPlanner", code: 500, userInfo: [NSLocalizedDescriptionKey: "Draw Things returned without registering its source image."])
+                }
+                try await waitIfPaused()
+                onProgress?("Rendering a 1080p motion film from that still…")
+                output = try await runPlannedTool("create_ken_burns_film", args: [
+                    "image_path": source.filePath, "prompt": plan.prompt, "duration_seconds": 8,
+                    "idempotency_key": plan.idempotencyKey
+                ])
+                try await waitIfPaused()
+            case .audio:
+                guard GovernedCommandRunner.executableURL(named: "ffmpeg") != nil else {
+                    throw NSError(domain: "Witness.CreationPlanner", code: 404, userInfo: [NSLocalizedDescriptionKey: "FFmpeg is needed to render the WAV. Install FFmpeg and retry."])
+                }
+                let lower = plan.prompt.lowercased()
+                let style = ["wind", "drone", "space", "rain"].first { lower.contains($0) } ?? "rain"
+                onProgress?("Rendering a local \(style) soundscape…")
+                output = try await runPlannedTool("create_ambient_soundscape", args: [
+                    "prompt": plan.prompt, "style": style, "duration_seconds": 30,
+                    "idempotency_key": plan.idempotencyKey
+                ])
+                try await waitIfPaused()
+            case .document:
+                onProgress?("Drafting the complete document with the selected model…")
+                switch await modelRouter.checkHealth() {
+                case .success: break
+                case .failure(let error): throw error
+                }
+                var documentContext = contextMessages
+                if let first = documentContext.first, first.role == "system" {
+                    let formatInstruction = plan.fileExtension == "md"
+                        ? "Return only the complete document body in Markdown."
+                        : "Return only the complete source file in the requested \(plan.fileExtension.uppercased()) format, with no Markdown fences."
+                    documentContext[0] = ChatMessagePayload(role: "system", content: first.content + "\n\n[DOCUMENT DELIVERY PLAN]\nCreate the complete finished artifact requested by the user. \(formatInstruction) Do not call tools and do not claim it is saved; Witness will save and verify the file after drafting.")
+                }
+                var content = ""
+                for try await token in modelRouter.streamResponse(messages: documentContext) {
+                    try Task.checkCancellation()
+                    content += token
+                }
+                try await waitIfPaused()
+                guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw NSError(domain: "Witness.CreationPlanner", code: 502, userInfo: [NSLocalizedDescriptionKey: "The model returned an empty document."])
+                }
+                onProgress?("Saving and verifying the document artifact…")
+                output = try await runPlannedTool("create_document_artifact", args: [
+                    "filename": "witness-\(plan.idempotencyKey).\(plan.fileExtension)", "content": content,
+                    "title": String(plan.prompt.prefix(80)), "idempotency_key": plan.idempotencyKey
+                ])
+                try await waitIfPaused()
+            }
+            try Task.checkCancellation()
+            studioRegistry.updateTask(id: taskID, status: .completed, progress: 1, description: "Artifact created and registered")
+            let message = "Creation complete. The finished artifact is saved and registered in the Asset Library.\n\n\(output)"
+            recordAssistantMessage(message)
+            onToken(message)
+            onComplete(.success(message))
+        } catch is CancellationError {
+            studioRegistry.updateTask(id: taskID, status: .cancelled, progress: 0, description: "Stopped by user", error: "Cancelled")
+            onComplete(.failure(CancellationError()))
+        } catch {
+            studioRegistry.updateTask(id: taskID, status: .failed, progress: 0, description: "Creation failed", error: error.localizedDescription)
+            onComplete(.failure(error))
+        }
+    }
+
+    private func runPlannedTool(_ id: String, args: [String: Any]) async throws -> String {
+        guard let tool = toolRegistry.tool(named: id) else {
+            throw NSError(domain: "Witness.CreationPlanner", code: 404, userInfo: [NSLocalizedDescriptionKey: "Required tool '\(id)' is unavailable."])
+        }
+        guard permissionEngine.evaluate(actionTier: tool.requiredTier, description: "Planned creation step: \(tool.name)") else {
+            throw NSError(domain: "Witness.CreationPlanner", code: 403, userInfo: [NSLocalizedDescriptionKey: "Current permission level blocks \(tool.name)."])
+        }
+        let result = try await tool.handler(args)
+        guard result.success else {
+            throw NSError(domain: "Witness.CreationPlanner", code: 500, userInfo: [NSLocalizedDescriptionKey: result.error ?? "\(tool.name) failed."])
+        }
+        return result.output
+    }
+
     // MARK: - Tool Calling & Governed Execution
     
     private func extractToolCall(from text: String) -> (toolId: String, args: [String: Any])? {
-        // 1. Support markdown ```tool_call ... ```
-        if let startRange = text.range(of: "```tool_call"),
-           let endRange = text.range(of: "```", range: startRange.upperBound..<text.endIndex) {
-            let jsonStr = String(text[startRange.upperBound..<endRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if let data = jsonStr.data(using: .utf8),
-               let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-               let toolId = dict["tool"] as? String ?? dict["tool_id"] as? String {
-                let params = dict["parameters"] as? [String: Any] ?? dict["arguments"] as? [String: Any] ?? [:]
-                return (toolId, params)
+        // Accept fenced calls and common local-model tool tokens. Find the end
+        // of the JSON object by balancing braces (arguments may contain objects).
+        let candidates: [String] = {
+            var values: [String] = []
+            if let r = text.range(of: "```tool_call"),
+               let end = text.range(of: "```", range: r.upperBound..<text.endIndex) {
+                values.append(String(text[r.upperBound..<end.lowerBound]))
             }
-        }
-        
-        // 2. Support chat template token <|tool_call|> or <|tool_call>call
-        if let callTokenRange = text.range(of: "<|tool_call") {
-            let remainder = String(text[callTokenRange.upperBound...])
-            if let startBracket = remainder.range(of: "{") {
-                let jsonCandidate = String(remainder[startBracket.lowerBound...])
-                if let endBracket = jsonCandidate.range(of: "}") {
-                    let jsonSubstring = String(jsonCandidate[..<endBracket.upperBound])
-                    if let data = jsonSubstring.data(using: .utf8),
-                       let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                       let toolId = dict["tool"] as? String ?? dict["tool_id"] as? String {
-                        let params = dict["parameters"] as? [String: Any] ?? dict["arguments"] as? [String: Any] ?? [:]
-                        return (toolId, params)
-                    }
+            if let r = text.range(of: "<|tool_call") {
+                values.append(String(text[r.upperBound...]))
+            }
+            return values
+        }()
+        for candidate in candidates {
+            guard let open = candidate.firstIndex(of: "{") else { continue }
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var end: String.Index?
+            for i in candidate[open...].indices {
+                let c = candidate[i]
+                if inString {
+                    if escaped { escaped = false }
+                    else if c == "\\" { escaped = true }
+                    else if c == "\"" { inString = false }
+                    continue
+                }
+                if c == "\"" { inString = true }
+                else if c == "{" { depth += 1 }
+                else if c == "}" {
+                    depth -= 1
+                    if depth == 0 { end = candidate.index(after: i); break }
                 }
             }
+            guard let end,
+                  let data = String(candidate[open..<end]).data(using: .utf8),
+                  let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let toolId = dict["tool"] as? String ?? dict["tool_id"] as? String ?? dict["name"] as? String
+            else { continue }
+            let params = dict["parameters"] as? [String: Any]
+                ?? dict["arguments"] as? [String: Any]
+                ?? dict["input"] as? [String: Any]
+                ?? [:]
+            return (toolId, params)
         }
         return nil
+    }
+
+    private func userFacingToolText(_ text: String) -> String {
+        guard let start = text.range(of: "```tool_call"),
+              let end = text.range(of: "```", range: start.upperBound..<text.endIndex) else { return "" }
+        return String(text[..<start.lowerBound] + text[end.upperBound...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func handleToolCall(
         action: (toolId: String, args: [String: Any]),
         originalReply: String,
+        contextMessages: [ChatMessagePayload],
         onToken: @escaping @Sendable (String) -> Void,
         onProposed: (@Sendable (PendingToolAction) -> Void)?,
         onComplete: @escaping @Sendable (Result<String, Error>) -> Void,
         toolCallCount: Int = 0,
         lastToolSignature: String = ""
     ) async {
-        // --- Tool call count guard (max 5 per turn) ---
+        do { try await waitIfPaused() }
+        catch {
+            onComplete(.failure(error))
+            return
+        }
+        let visibleReply = userFacingToolText(originalReply)
+        let visiblePrefix = visibleReply.isEmpty ? "" : visibleReply + "\n\n"
+        // --- Tool call count guard ---
         let currentCount = toolCallCount + 1
-        guard currentCount <= 5 else {
-            let abortMsg = "\n\n⚠️ Tool call limit reached: Witness aborted after 5 consecutive tool invocations in a single turn to prevent runaway loops. Please refine your request."
-            recordAssistantMessage(originalReply + abortMsg)
-            onComplete(.success(originalReply + abortMsg))
+        guard currentCount <= 20 else {
+            let abortMsg = "\n\n⚠️ Tool call limit reached after 20 steps. The workflow stopped to prevent an uncontrolled loop."
+            recordAssistantMessage(visiblePrefix + abortMsg.trimmingCharacters(in: .whitespacesAndNewlines))
+            onComplete(.success(visiblePrefix + abortMsg.trimmingCharacters(in: .whitespacesAndNewlines)))
             return
         }
 
@@ -322,30 +536,30 @@ public final class CoreOrchestrator: @unchecked Sendable {
         let signature = "\(action.toolId):\(String(data: argsData, encoding: .utf8) ?? "")"
         if !lastToolSignature.isEmpty && signature == lastToolSignature {
             let loopMsg = "\n\n⚠️ Loop detected: the same tool call ('\(action.toolId)' with identical arguments) was invoked twice consecutively. Aborting to prevent an infinite loop."
-            recordAssistantMessage(originalReply + loopMsg)
-            onComplete(.success(originalReply + loopMsg))
+            recordAssistantMessage(visiblePrefix + loopMsg.trimmingCharacters(in: .whitespacesAndNewlines))
+            onComplete(.success(visiblePrefix + loopMsg.trimmingCharacters(in: .whitespacesAndNewlines)))
             return
         }
 
         guard let toolDef = toolRegistry.tool(named: action.toolId) else {
             let errMsg = "Tool '\(action.toolId)' not found in registry."
-            recordAssistantMessage("\(originalReply)\n\n[Tool Error: \(errMsg)]")
-            onComplete(.success(originalReply))
+            recordAssistantMessage("\(visiblePrefix)[Tool Error: \(errMsg)]")
+            onComplete(.success(visiblePrefix))
             return
         }
 
         // Parameter schema validation
         if case .failure(let err) = toolRegistry.validateParameters(tool: toolDef, args: action.args) {
-            recordAssistantMessage("\(originalReply)\n\n[Schema Validation Error: \(err.localizedDescription)]")
-            onComplete(.success(originalReply))
+            recordAssistantMessage("\(visiblePrefix)[Schema Validation Error: \(err.localizedDescription)]")
+            onComplete(.success(visiblePrefix))
             return
         }
 
         // Check permission boundary
         guard permissionEngine.evaluate(actionTier: toolDef.requiredTier, description: "Invoke tool '\(toolDef.name)'") else {
             let deniedMsg = "\n\n⚠️ Action '\(toolDef.name)' was prevented by permission level (\(permissionEngine.currentTier.rawValue))."
-            recordAssistantMessage(originalReply + deniedMsg)
-            onComplete(.success(originalReply + deniedMsg))
+            recordAssistantMessage(visiblePrefix + deniedMsg.trimmingCharacters(in: .whitespacesAndNewlines))
+            onComplete(.success(visiblePrefix + deniedMsg.trimmingCharacters(in: .whitespacesAndNewlines)))
             return
         }
 
@@ -357,9 +571,20 @@ public final class CoreOrchestrator: @unchecked Sendable {
                 arguments: action.args,
                 requiredTier: toolDef.requiredTier
             )
+            let workflow = PendingToolWorkflow(
+                contextMessages: contextMessages,
+                originalReply: originalReply,
+                toolCallCount: currentCount,
+                lastToolSignature: signature,
+                onToken: onToken,
+                onToolActionProposed: onProposed,
+                onComplete: onComplete
+            )
+            queue.sync(flags: .barrier) {
+                pendingToolWorkflows[pending.id] = workflow
+            }
             onProposed?(pending)
-            recordAssistantMessage("\(originalReply)\n\n[Pending Approval: '\(toolDef.name)' requires user authorization.]")
-            onComplete(.success(originalReply))
+            onComplete(.success("Waiting for approval to run \(toolDef.name)."))
             return
         }
 
@@ -375,7 +600,7 @@ public final class CoreOrchestrator: @unchecked Sendable {
         )
         studioRegistry.recordTask(taskRecord)
 
-        // --- Authorized: execute tool with timeout guard ---
+        // --- Authorized: execute the tool, then continue the model workflow ---
         do {
             let res = try await toolDef.handler(action.args)
 
@@ -383,57 +608,158 @@ public final class CoreOrchestrator: @unchecked Sendable {
             studioRegistry.updateTask(id: taskId, status: .completed, progress: 1.0,
                                       description: res.success ? "Completed successfully" : (res.error ?? "Returned failure"))
 
-            let resultBlock = "\n\n[Tool '\(toolDef.name)' Result]:\n\(res.output)"
-            recordAssistantMessage(originalReply + resultBlock)
-
-            // Smart Follow-Up Turn: Feed tool result back to the model for intelligent synthesis
-            let followUpPayloads: [ChatMessagePayload] = [
-                ChatMessagePayload(role: "system", content: "You are Witness. The tool '\(toolDef.name)' was executed and returned the following data. Synthesize a concise, clear response to the user explaining the result.\n\nOutput:\n\(res.output)"),
-                ChatMessagePayload(role: "user", content: "Synthesize this result.")
-            ]
-            var synthesis = "\n\n"
-            if let followUpStream = try? modelRouter.streamResponse(messages: followUpPayloads) {
-                for try await token in followUpStream {
-                    synthesis += token
-                    onToken(token)
-                }
-                recordAssistantMessage(synthesis)
-            }
-
-            onComplete(.success(originalReply + resultBlock + synthesis))
+            await continueWorkflow(
+                toolName: toolDef.name,
+                result: res,
+                contextMessages: contextMessages,
+                originalReply: originalReply,
+                toolCallCount: currentCount,
+                lastToolSignature: signature,
+                onToken: onToken,
+                onProposed: onProposed,
+                onComplete: onComplete
+            )
         } catch is CancellationError {
-            let timeoutResult = ToolExecutionResult(success: false, output: "", error: "Tool timed out after 30s")
             studioRegistry.updateTask(id: taskId, status: .failed, progress: 0.0,
-                                      description: "Timed out", error: "Exceeded 30-second deadline")
-            let errBlock = "\n\n[Tool '\(toolDef.name)' timed out after 30 seconds. The operation was cancelled.]"
-            recordAssistantMessage(originalReply + errBlock)
-            _ = timeoutResult
-            onComplete(.success(originalReply + errBlock))
+                                      description: "Cancelled", error: "Stopped by user")
+            onComplete(.failure(CancellationError()))
         } catch {
             studioRegistry.updateTask(id: taskId, status: .failed, progress: 0.0,
                                       description: "Execution failed", error: error.localizedDescription)
             let errBlock = "\n\n[Tool Execution Failed]: \(error.localizedDescription)"
-            recordAssistantMessage(originalReply + errBlock)
-            onComplete(.success(originalReply + errBlock))
+            recordAssistantMessage(visiblePrefix + errBlock)
+            onComplete(.success(visiblePrefix + errBlock))
+        }
+    }
+
+    private func continueWorkflow(
+        toolName: String,
+        result: ToolExecutionResult,
+        contextMessages: [ChatMessagePayload],
+        originalReply: String,
+        toolCallCount: Int,
+        lastToolSignature: String,
+        onToken: @escaping @Sendable (String) -> Void,
+        onProposed: (@Sendable (PendingToolAction) -> Void)?,
+        onComplete: @escaping @Sendable (Result<String, Error>) -> Void
+    ) async {
+        let resultText = result.success ? result.output : (result.error ?? result.output)
+        let nextContext = contextMessages + [
+            ChatMessagePayload(role: "assistant", content: originalReply),
+            ChatMessagePayload(role: "tool", content: "Tool '\(toolName)' finished (success: \(result.success)).\n\(resultText)")
+        ]
+        do {
+            var nextReply = ""
+            let stream = modelRouter.streamResponse(messages: nextContext)
+            for try await token in stream {
+                try Task.checkCancellation()
+                nextReply += token
+            }
+            try await waitIfPaused()
+            if let nextAction = extractToolCall(from: nextReply) {
+                await handleToolCall(
+                    action: nextAction,
+                    originalReply: nextReply,
+                    contextMessages: nextContext,
+                    onToken: onToken,
+                    onProposed: onProposed,
+                    onComplete: onComplete,
+                    toolCallCount: toolCallCount,
+                    lastToolSignature: lastToolSignature
+                )
+            } else {
+                let visible = userFacingToolText(nextReply)
+                onToken(visible)
+                recordAssistantMessage(visible)
+                onComplete(.success(visible))
+            }
+        } catch {
+            onComplete(.failure(error))
         }
     }
     
     public func executePendingAction(_ action: PendingToolAction) async -> ToolExecutionResult {
+        let taskID = UUID()
+        let task = Task { await self.executePendingActionWork(action) }
+        queue.sync(flags: .barrier) {
+            activeToolTask = task
+            activeToolTaskID = taskID
+        }
+        let result = await task.value
+        queue.sync(flags: .barrier) {
+            if activeToolTaskID == taskID {
+                activeToolTask = nil
+                activeToolTaskID = nil
+            }
+        }
+        return result
+    }
+
+    private func executePendingActionWork(_ action: PendingToolAction) async -> ToolExecutionResult {
         guard let toolDef = toolRegistry.tool(named: action.toolId) else {
             return ToolExecutionResult(success: false, output: "", error: "Tool not registered")
+        }
+
+        let workflow = queue.sync(flags: .barrier) {
+            pendingToolWorkflows.removeValue(forKey: action.id)
         }
         
         // Audit log explicit user approval
         _ = permissionEngine.evaluate(actionTier: toolDef.requiredTier, description: "User explicitly approved tool '\(toolDef.name)'")
         
+        let taskID = UUID()
+        studioRegistry.recordTask(StudioTaskRecord(
+            id: taskID,
+            name: "Tool: \(toolDef.name)",
+            studioId: "orchestrator",
+            status: .running,
+            progress: 0.1,
+            statusDescription: "Running approved action until completion"
+        ))
+
         do {
             let result = try await toolDef.handler(action.arguments)
-            let logMsg = "[Approved Tool '\(toolDef.name)' Executed]:\n\(result.output)"
-            recordAssistantMessage(logMsg)
+            studioRegistry.updateTask(
+                id: taskID,
+                status: result.success ? .completed : .failed,
+                progress: result.success ? 1.0 : 0.0,
+                description: result.success ? "Completed successfully" : (result.error ?? "Command failed"),
+                error: result.success ? nil : result.error
+            )
+            if let workflow {
+                await continueWorkflow(
+                    toolName: toolDef.name,
+                    result: result,
+                    contextMessages: workflow.contextMessages,
+                    originalReply: workflow.originalReply,
+                    toolCallCount: workflow.toolCallCount,
+                    lastToolSignature: workflow.lastToolSignature,
+                    onToken: workflow.onToken,
+                    onProposed: workflow.onToolActionProposed,
+                    onComplete: workflow.onComplete
+                )
+            } else {
+                recordAssistantMessage("[Approved Tool '\(toolDef.name)' Executed]:\n\(result.output)")
+            }
             return result
         } catch {
+            studioRegistry.updateTask(id: taskID, status: .failed, progress: 0.0, description: "Execution failed", error: error.localizedDescription)
             let errResult = ToolExecutionResult(success: false, output: "", error: error.localizedDescription)
-            recordAssistantMessage("[Approved Tool '\(toolDef.name)' Failed]: \(error.localizedDescription)")
+            if let workflow {
+                await continueWorkflow(
+                    toolName: toolDef.name,
+                    result: errResult,
+                    contextMessages: workflow.contextMessages,
+                    originalReply: workflow.originalReply,
+                    toolCallCount: workflow.toolCallCount,
+                    lastToolSignature: workflow.lastToolSignature,
+                    onToken: workflow.onToken,
+                    onProposed: workflow.onToolActionProposed,
+                    onComplete: workflow.onComplete
+                )
+            } else {
+                recordAssistantMessage("[Approved Tool '\(toolDef.name)' Failed]: \(error.localizedDescription)")
+            }
             return errResult
         }
     }

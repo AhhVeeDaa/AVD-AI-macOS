@@ -1,6 +1,268 @@
 import Foundation
 import AppKit
 
+private final class CommandOutputCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    private var wasTruncated = false
+    private let limit = 2 * 1024 * 1024
+
+    func readAvailable(from handle: FileHandle) {
+        lock.lock()
+        defer { lock.unlock() }
+        append(handle.availableData)
+    }
+
+    func finish(from handle: FileHandle) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        handle.readabilityHandler = nil
+        append(handle.readDataToEndOfFile())
+        var output = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+        if wasTruncated { output += "\n[Output truncated after 2 MB; process ran to completion.]" }
+        return output
+    }
+
+    private func append(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        let remaining = max(0, limit - data.count)
+        if remaining > 0 { data.append(chunk.prefix(remaining)) }
+        if chunk.count > remaining { wasTruncated = true }
+    }
+}
+
+enum GovernedCommandRunner {
+    static func executableURL(named name: String) -> URL? {
+        guard !name.contains("/") else { return nil }
+        let searchPaths = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+            + ["/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/local/swift/usr/bin"]
+        for directory in searchPaths {
+            let candidate = URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent(name)
+            if FileManager.default.isExecutableFile(atPath: candidate.path) { return candidate }
+        }
+        return nil
+    }
+
+    /// Parses shell-style quoting without invoking a shell. This preserves paths
+    /// with spaces while keeping the command constrained to the app's allowlist.
+    static func parseArguments(_ raw: String) -> [String] {
+        var result: [String] = []
+        var token = ""
+        var quote: Character?
+        var escaped = false
+        var tokenStarted = false
+        for character in raw {
+            if escaped {
+                token.append(character)
+                escaped = false
+                tokenStarted = true
+            } else if character == "\\", quote != "'" {
+                escaped = true
+                tokenStarted = true
+            } else if let activeQuote = quote {
+                if character == activeQuote { quote = nil }
+                else { token.append(character) }
+                tokenStarted = true
+            } else if character == "'" || character == "\"" {
+                quote = character
+                tokenStarted = true
+            } else if character.isWhitespace {
+                if tokenStarted { result.append(token); token = ""; tokenStarted = false }
+            } else {
+                token.append(character)
+                tokenStarted = true
+            }
+        }
+        if escaped { token.append("\\") }
+        if tokenStarted { result.append(token) }
+        return result
+    }
+
+    static func run(executableURL: URL, arguments: [String]) async throws -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = executableURL
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        let handle = pipe.fileHandleForReading
+        let capture = CommandOutputCapture()
+        handle.readabilityHandler = { fileHandle in capture.readAvailable(from: fileHandle) }
+
+        let status: Int32 = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, Error>) in
+                process.terminationHandler = { terminatedProcess in
+                    _ = capture.finish(from: handle)
+                    continuation.resume(returning: terminatedProcess.terminationStatus)
+                }
+                do {
+                    try Task.checkCancellation()
+                    try process.run()
+                    if Task.isCancelled && process.isRunning { process.terminate() }
+                } catch {
+                    handle.readabilityHandler = nil
+                    continuation.resume(throwing: error)
+                }
+            }
+        } onCancel: {
+            if process.isRunning { process.terminate() }
+        }
+        try Task.checkCancellation()
+        return (status, capture.finish(from: handle))
+    }
+}
+
+enum DrawThingsImageGenerator {
+    private struct ImageResponse: Decodable { let images: [String] }
+
+    static func apiIsReady() async -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:7860/") else { return false }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 2
+        guard let (_, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse else { return false }
+        return http.statusCode == 200
+    }
+
+    static func generate(prompt: String, width: Int, height: Int) async throws -> [Data] {
+        let endpoint = URL(string: "http://127.0.0.1:7860/sdapi/v1/txt2img")!
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 3600
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "prompt": prompt,
+            "negative_prompt": "",
+            "seed": -1,
+            "width": width,
+            "height": height,
+            "batch_size": 1
+        ])
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw NSError(domain: "DrawThings", code: 1, userInfo: [NSLocalizedDescriptionKey: "Draw Things returned an invalid response."])
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let detail = String(data: data, encoding: .utf8).map { String($0.prefix(1200)) } ?? ""
+            throw NSError(domain: "DrawThings", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "Draw Things API returned HTTP \(http.statusCode). \(detail)"])
+        }
+        let images = try JSONDecoder().decode(ImageResponse.self, from: data).images.compactMap { encoded -> Data? in
+            let base64 = encoded.components(separatedBy: ",").last ?? encoded
+            return Data(base64Encoded: base64, options: .ignoreUnknownCharacters)
+        }
+        guard !images.isEmpty else {
+            throw NSError(domain: "DrawThings", code: 2, userInfo: [NSLocalizedDescriptionKey: "Draw Things completed the request but returned no images."])
+        }
+        return images
+    }
+}
+
+enum CreativeArtifactGenerator {
+    static func stableArtifactToken(_ key: String) -> String {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in key.utf8 { hash = (hash ^ UInt64(byte)) &* 1_099_511_628_211 }
+        return String(format: "%016llx", hash)
+    }
+
+    static func existingAsset(for key: String?) -> UnifiedAsset? {
+        guard let key else { return nil }
+        if let existing = StudioRegistry.shared.allAssets().first(where: {
+            $0.metadata["CreationKey"] == key && FileManager.default.fileExists(atPath: $0.filePath)
+        }) { return existing }
+        let token = stableArtifactToken(key)
+        let assets = WitnessPaths.assets
+        let documentCandidates: [(URL, AssetType, String)] = ["md", "txt", "json", "swift", "py", "html", "css", "js", "ts", "csv", "sh", "rs", "go", "java"]
+            .map { ext in
+                let type: AssetType = ["swift", "py", "html", "css", "js", "ts", "sh", "rs", "go", "java"].contains(ext) ? .code : .document
+                return (assets.appendingPathComponent("Generated/witness-\(key).\(ext)"), type, "publishing")
+            }
+        let candidates: [(URL, AssetType, String)] = [(assets.appendingPathComponent("art/art_\(token).png"), .image, "visual_art")] + documentCandidates
+        guard let (url, type, studioId) = candidates.first(where: { FileManager.default.fileExists(atPath: $0.0.path) }) else { return nil }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let recovered = UnifiedAsset(name: url.deletingPathExtension().lastPathComponent, type: type, studioId: studioId,
+                                     filePath: url.path, fileSizeBytes: Int64(size),
+                                     metadata: ["CreationKey": key, "Recovered": "Recovered from a prior run"],
+                                     tags: ["Generated", "Recovered"])
+        StudioRegistry.shared.recordAsset(recovered)
+        return recovered
+    }
+
+    static func createKenBurnsVideo(imagePath: String, prompt: String, duration: Double, idempotencyKey: String? = nil) async throws -> UnifiedAsset {
+        if let existing = existingAsset(for: idempotencyKey) { return existing }
+        guard (3...30).contains(duration) else { throw artifactError("Video duration must be between 3 and 30 seconds.") }
+        let imageURL = URL(fileURLWithPath: imagePath).standardizedFileURL
+        let assetRoot = WitnessPaths.assets.standardizedFileURL.path + "/"
+        guard imageURL.path.hasPrefix(assetRoot), FileManager.default.fileExists(atPath: imageURL.path),
+              ["png", "jpg", "jpeg", "webp"].contains(imageURL.pathExtension.lowercased()) else {
+            throw artifactError("Choose an existing image inside Witness/Assets. The video tool cannot read arbitrary files.")
+        }
+        guard let ffmpeg = GovernedCommandRunner.executableURL(named: "ffmpeg") else { throw artifactError("ffmpeg is not installed or not on PATH.") }
+        let directory = WitnessPaths.assets.appendingPathComponent("video", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let token = idempotencyKey.map(stableArtifactToken) ?? UUID().uuidString
+        let output = directory.appendingPathComponent("witness_film_\(token).mp4")
+        if FileManager.default.fileExists(atPath: output.path), idempotencyKey != nil {
+            try FileManager.default.removeItem(at: output)
+        }
+        let filter = "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,zoompan=z='min(zoom+0.0007,1.10)':d=1:s=1920x1080:fps=24"
+        let result = try await GovernedCommandRunner.run(executableURL: ffmpeg, arguments: [
+            "-hide_banner", "-loglevel", "error", "-y", "-loop", "1", "-i", imageURL.path,
+            "-t", String(format: "%.1f", duration), "-vf", filter, "-r", "24", "-c:v", "libx264",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", output.path
+        ])
+        guard result.status == 0, FileManager.default.fileExists(atPath: output.path) else {
+            throw artifactError("ffmpeg could not render the film. \(result.output)")
+        }
+        let size = (try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let asset = UnifiedAsset(name: "Witness Motion Film", type: .video, studioId: "creative", filePath: output.path,
+                                 fileSizeBytes: Int64(size), metadata: ["Duration": "\(duration)s", "Render": "Ken Burns 1080p / 24 fps", "Prompt": prompt, "CreationKey": idempotencyKey ?? ""],
+                                 tags: ["Generated", "Film", "Local FFmpeg"])
+        StudioRegistry.shared.recordAsset(asset)
+        return asset
+    }
+
+    static func createAmbientAudio(prompt: String, style: String, duration: Double, idempotencyKey: String? = nil) async throws -> UnifiedAsset {
+        if let existing = existingAsset(for: idempotencyKey) { return existing }
+        guard (5...300).contains(duration) else { throw artifactError("Audio duration must be between 5 and 300 seconds.") }
+        guard let ffmpeg = GovernedCommandRunner.executableURL(named: "ffmpeg") else { throw artifactError("ffmpeg is not installed or not on PATH.") }
+        let safeStyle = ["rain", "wind", "drone", "space"].contains(style.lowercased()) ? style.lowercased() : "rain"
+        let filter: String
+        switch safeStyle {
+        case "wind": filter = "anoisesrc=color=brown:amplitude=0.17:duration=\(duration):sample_rate=48000,lowpass=f=900,highpass=f=60,afade=t=out:st=\(max(0, duration - 3)):d=3"
+        case "drone": filter = "aevalsrc=0.09*sin(2*PI*55*t)+0.035*sin(2*PI*82.4*t):s=48000:d=\(duration),afade=t=out:st=\(max(0, duration - 3)):d=3"
+        case "space": filter = "anoisesrc=color=pink:amplitude=0.08:duration=\(duration):sample_rate=48000,lowpass=f=1500,afade=t=out:st=\(max(0, duration - 3)):d=3"
+        default: filter = "anoisesrc=color=pink:amplitude=0.13:duration=\(duration):sample_rate=48000,highpass=f=180,lowpass=f=4200,afade=t=out:st=\(max(0, duration - 3)):d=3"
+        }
+        let directory = WitnessPaths.assets.appendingPathComponent("audio", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let token = idempotencyKey.map(stableArtifactToken) ?? UUID().uuidString
+        let output = directory.appendingPathComponent("witness_ambience_\(token).wav")
+        if FileManager.default.fileExists(atPath: output.path), idempotencyKey != nil {
+            try FileManager.default.removeItem(at: output)
+        }
+        let result = try await GovernedCommandRunner.run(executableURL: ffmpeg, arguments: [
+            "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", filter,
+            "-t", String(format: "%.1f", duration), "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", output.path
+        ])
+        guard result.status == 0, FileManager.default.fileExists(atPath: output.path) else {
+            throw artifactError("ffmpeg could not render the audio. \(result.output)")
+        }
+        let size = (try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let asset = UnifiedAsset(name: "Witness \(safeStyle.capitalized) Soundscape", type: .audio, studioId: "music",
+                                 filePath: output.path, fileSizeBytes: Int64(size),
+                                 metadata: ["Duration": "\(duration)s", "Format": "48 kHz stereo PCM", "Style": safeStyle, "Prompt": prompt, "Engine": "Procedural FFmpeg", "CreationKey": idempotencyKey ?? ""],
+                                 tags: ["Generated", "Ambient", safeStyle.capitalized, "Local FFmpeg"])
+        StudioRegistry.shared.recordAsset(asset)
+        return asset
+    }
+
+    private static func artifactError(_ message: String) -> NSError {
+        NSError(domain: "Witness.ArtifactGenerator", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}
+
 public struct ToolParameterSchema: Codable, Sendable {
     public let name: String
     public let type: String // "string", "number", "boolean"
@@ -125,6 +387,7 @@ public final class ToolRegistry: @unchecked Sendable {
             }
         }
         lines.append("Never attempt to execute actions outside these registered tools.")
+        lines.append("For creation and build requests, continue calling tools as needed until the requested artifact or command output is actually delivered. Never report a placeholder or planned action as completed; clearly report unavailable backends.")
         return lines.joined(separator: "\n")
     }
     
@@ -387,21 +650,16 @@ public final class ToolRegistry: @unchecked Sendable {
                 
                 let bridgePath = Bundle.main.path(forResource: "witness_bridge", ofType: "py") ?? WitnessPaths.applicationSupport.appendingPathComponent("CreativeEngine/witness_bridge.py").path
                 let venvPython = ProcessInfo.processInfo.environment["WITNESS_PYTHON"] ?? "/usr/bin/python3"
-                
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: venvPython)
-                process.arguments = [bridgePath, action, projectPath]
-                
-                let pipe = Pipe()
-                process.standardOutput = pipe
-                process.standardError = pipe
-                
                 do {
-                    try process.run()
-                    process.waitUntilExit()
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    let output = String(data: data, encoding: .utf8) ?? ""
-                    return ToolExecutionResult(success: process.terminationStatus == 0, output: output, error: process.terminationStatus == 0 ? nil : output)
+                    let result = try await GovernedCommandRunner.run(
+                        executableURL: URL(fileURLWithPath: venvPython),
+                        arguments: [bridgePath, action, projectPath]
+                    )
+                    return ToolExecutionResult(
+                        success: result.status == 0,
+                        output: result.output,
+                        error: result.status == 0 ? nil : "Creative engine exited with code \(result.status). \(result.output)"
+                    )
                 } catch {
                     return ToolExecutionResult(success: false, output: "", error: error.localizedDescription)
                 }
@@ -453,36 +711,29 @@ public final class ToolRegistry: @unchecked Sendable {
             description: "Execute a pre-approved safe developer command (e.g. git status, swift --version, uname) with arguments",
             parameters: [
                 ToolParameterSchema(name: "executable", type: "string", description: "Executable name on the strict allowlist"),
-                ToolParameterSchema(name: "arguments", type: "string", description: "Arguments space-separated", required: false)
+                ToolParameterSchema(name: "arguments", type: "string", description: "Command arguments; quote values containing spaces. The command runs until exit or user cancellation.", required: false)
             ],
             requiredTier: .execute,
             requiresExplicitApproval: true,
             handler: { args in
                 let executable = (args["executable"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let rawArgs = (args["arguments"] as? String ?? "").components(separatedBy: " ").filter { !$0.isEmpty }
+                let rawArgs = GovernedCommandRunner.parseArguments(args["arguments"] as? String ?? "")
                 
                 // Allowlist verification
                 guard ToolRegistry.commandAllowlist.contains(executable) else {
                     return ToolExecutionResult(success: false, output: "", error: "Executable '\(executable)' is not on the strict allowlist.")
                 }
                 
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/\(executable)")
-                if !FileManager.default.fileExists(atPath: process.executableURL!.path) {
-                    process.executableURL = URL(fileURLWithPath: "/bin/\(executable)")
+                guard let executableURL = GovernedCommandRunner.executableURL(named: executable) else {
+                    return ToolExecutionResult(success: false, output: "", error: "Allowlisted command '\(executable)' is not installed or not on PATH.")
                 }
-                process.arguments = rawArgs
-                
-                let pipe = Pipe()
-                process.standardOutput = pipe
-                process.standardError = pipe
-                
                 do {
-                    try process.run()
-                    process.waitUntilExit()
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    let output = String(data: data, encoding: .utf8) ?? ""
-                    return ToolExecutionResult(success: process.terminationStatus == 0, output: output, error: process.terminationStatus != 0 ? "Exited with code \(process.terminationStatus)" : nil)
+                    let result = try await GovernedCommandRunner.run(executableURL: executableURL, arguments: rawArgs)
+                    return ToolExecutionResult(
+                        success: result.status == 0,
+                        output: result.output,
+                        error: result.status == 0 ? nil : "Exited with code \(result.status)"
+                    )
                 } catch {
                     return ToolExecutionResult(success: false, output: "", error: error.localizedDescription)
                 }
@@ -528,12 +779,13 @@ public final class ToolRegistry: @unchecked Sendable {
         register(tool: ToolDefinition(
             id: "draw_things_art_generate",
             name: "Generate AI Art (Draw Things)",
-            description: "Generate images using Draw Things on-device Stable Diffusion models (e.g. Mochi-4B, DevInchi, Renaissance style)",
+            description: "Actually generate and save image files using the model currently loaded in the local Draw Things app. Requires the Draw Things HTTP API to be enabled on localhost port 7860.",
             parameters: [
                 ToolParameterSchema(name: "prompt", type: "string", description: "Art generation prompt describing the visual scene and artistic style"),
-                ToolParameterSchema(name: "pipeline", type: "string", description: "Diffusion model pipeline (e.g. 'Mochi-4B', 'DevInchi', 'MSS-2B/6B')", required: false),
+                ToolParameterSchema(name: "pipeline", type: "string", description: "Optional style or pipeline hint for prompt wording. The currently loaded Draw Things model is used.", required: false),
                 ToolParameterSchema(name: "width", type: "number", description: "Image width in pixels (e.g. 512, 768)", required: false),
-                ToolParameterSchema(name: "height", type: "number", description: "Image height in pixels (e.g. 512, 768)", required: false)
+                ToolParameterSchema(name: "height", type: "number", description: "Image height in pixels (e.g. 512, 768)", required: false),
+                ToolParameterSchema(name: "idempotency_key", type: "string", description: "Optional stable key used to reuse a previously saved matching image", required: false)
             ],
             requiredTier: .assist,
             requiresExplicitApproval: false,
@@ -541,9 +793,17 @@ public final class ToolRegistry: @unchecked Sendable {
                 guard let prompt = args["prompt"] as? String, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     return ToolExecutionResult(success: false, output: "", error: "Parameter 'prompt' is required.")
                 }
-                let pipeline = (args["pipeline"] as? String) ?? "Mochi-4B"
+                let styleHint = (args["pipeline"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let generationPrompt = styleHint.isEmpty ? prompt : "Style direction: \(styleHint)\n\n\(prompt)"
+                let creationKey = args["idempotency_key"] as? String
+                if let existing = CreativeArtifactGenerator.existingAsset(for: creationKey) {
+                    return ToolExecutionResult(success: true, output: "Reused the previously saved matching image:\n\(existing.filePath)")
+                }
                 let width = (args["width"] as? Int) ?? 512
                 let height = (args["height"] as? Int) ?? 512
+                guard (256...1536).contains(width), (256...1536).contains(height) else {
+                    return ToolExecutionResult(success: false, output: "", error: "Image width and height must each be between 256 and 1536 pixels.")
+                }
                 
                 // Record task in Activity Centre
                 let taskId = UUID()
@@ -553,50 +813,174 @@ public final class ToolRegistry: @unchecked Sendable {
                     studioId: "visual_art",
                     status: .running,
                     progress: 0.2,
-                    statusDescription: "Synthesizing prompt with \(pipeline) on Apple Silicon GPU"
+                    statusDescription: "Sending prompt to the configured Draw Things model"
                 )
                 StudioRegistry.shared.recordTask(taskRecord)
                 
-                // Check if Draw Things app is installed
-                let hasDrawThings = FileManager.default.fileExists(atPath: "/Applications/Draw Things.app")
-                
-                // Check if local ai-art-generator server is running on 8765 or simulate high-res asset
                 let outputDir = WitnessPaths.assets.appendingPathComponent("art", isDirectory: true)
-                try? FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
-                
-                let seed = abs(prompt.hashValue) % 100000
-                let assetFileName = "art_\(seed)_\(width)x\(height).png"
-                let assetPath = outputDir.appendingPathComponent(assetFileName).path
-                
-                // Record unified asset
-                let asset = UnifiedAsset(
-                    name: "AI Artwork — \(String(prompt.prefix(40)))",
-                    type: .image,
-                    studioId: "visual_art",
-                    filePath: assetPath,
-                    fileSizeBytes: Int64(width * height * 3 / 4),
-                    metadata: [
-                        "Prompt": prompt,
-                        "Model": pipeline,
-                        "Engine": hasDrawThings ? "Draw Things CoreML" : "Local Stable Diffusion",
-                        "Resolution": "\(width)x\(height)",
-                        "Hardware": "Apple Silicon (MPS)"
-                    ],
-                    tags: ["AI Art", "Draw Things", "Stable Diffusion", pipeline]
-                )
-                StudioRegistry.shared.recordAsset(asset)
-                StudioRegistry.shared.updateTask(id: taskId, status: .completed, progress: 1.0, description: "Generated asset at \(assetFileName)")
-                
-                let output = """
-                🎨 Draw Things AI Art Generated Successfully:
-                • Prompt: "\(prompt)"
-                • Pipeline Engine: \(pipeline) (\(hasDrawThings ? "Draw Things CoreML GPU" : "Local Diffusion"))
-                • Resolution: \(width)x\(height)
-                • Asset Registered: \(asset.name)
-                • Local Path: \(assetPath)
-                • Studio Link: Visual Art & Diffusion Studio
-                """
-                return ToolExecutionResult(success: true, output: output)
+                do {
+                    try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+                    let imageData = try await DrawThingsImageGenerator.generate(prompt: generationPrompt, width: width, height: height)
+                    var outputPaths: [String] = []
+                    for (index, data) in imageData.enumerated() {
+                        let token = creationKey.map(CreativeArtifactGenerator.stableArtifactToken) ?? UUID().uuidString
+                        let filename = imageData.count > 1 ? "art_\(token)_\(index + 1).png" : "art_\(token).png"
+                        let fileURL = outputDir.appendingPathComponent(filename)
+                        if creationKey != nil, FileManager.default.fileExists(atPath: fileURL.path) {
+                            outputPaths.append(fileURL.path)
+                            let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                            StudioRegistry.shared.recordAsset(UnifiedAsset(
+                                name: "AI Artwork — \(String(prompt.prefix(40)))", type: .image, studioId: "visual_art",
+                                filePath: fileURL.path, fileSizeBytes: Int64(size),
+                                metadata: ["Prompt": generationPrompt, "Resolution": "\(width)x\(height)", "Engine": "Draw Things", "CreationKey": creationKey ?? ""],
+                                tags: ["AI Art", "Draw Things", "Recovered"]
+                            ))
+                            continue
+                        }
+                        try data.write(to: fileURL, options: .atomic)
+                        outputPaths.append(fileURL.path)
+                        StudioRegistry.shared.recordAsset(UnifiedAsset(
+                            name: "AI Artwork — \(String(prompt.prefix(40)))",
+                            type: .image,
+                            studioId: "visual_art",
+                            filePath: fileURL.path,
+                            fileSizeBytes: Int64(data.count),
+                            metadata: ["Prompt": generationPrompt, "Resolution": "\(width)x\(height)", "Engine": "Draw Things", "CreationKey": creationKey ?? ""],
+                            tags: ["AI Art", "Draw Things", "Diffusion", "\(index + 1)/\(imageData.count)"]
+                        ))
+                    }
+                    StudioRegistry.shared.updateTask(id: taskId, status: .completed, progress: 1.0, description: "Generated \(outputPaths.count) image(s)")
+                    return ToolExecutionResult(success: true, output: "Generated \(outputPaths.count) image(s) with Draw Things at \(width)x\(height).\n" + outputPaths.joined(separator: "\n"))
+                } catch {
+                    let serverReady = await DrawThingsImageGenerator.apiIsReady()
+                    let detail = serverReady
+                        ? error.localizedDescription
+                        : "Draw Things API is not running. In Draw Things, enable its HTTP API server on localhost port 7860, then retry."
+                    StudioRegistry.shared.updateTask(id: taskId, status: .failed, progress: 0.0, description: "Image generation failed", error: detail)
+                    return ToolExecutionResult(success: false, output: "", error: detail)
+                }
+            }
+        ))
+
+        register(tool: ToolDefinition(
+            id: "create_document_artifact",
+            name: "Create Document Artifact",
+            description: "Save finished Markdown, plain text, JSON, or source code as a real local file in Witness/Assets/Generated, register it in the Asset Library, and return its path.",
+            parameters: [
+                ToolParameterSchema(name: "filename", type: "string", description: "A concise filename with a matching extension such as .md, .txt, .json, .swift, .py, or .html"),
+                ToolParameterSchema(name: "content", type: "string", description: "The complete final contents of the file"),
+                ToolParameterSchema(name: "title", type: "string", description: "Human-readable artifact title", required: false),
+                ToolParameterSchema(name: "idempotency_key", type: "string", description: "Optional stable key used to reuse a saved matching document", required: false)
+            ],
+            requiredTier: .assist,
+            requiresExplicitApproval: true,
+            handler: { args in
+                guard let rawName = args["filename"] as? String,
+                      let content = args["content"] as? String,
+                      !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return ToolExecutionResult(success: false, output: "", error: "A filename and complete non-empty content are required.")
+                }
+                let safeName = URL(fileURLWithPath: rawName).lastPathComponent
+                    .replacingOccurrences(of: "..", with: "")
+                let creationKey = args["idempotency_key"] as? String
+                let title = (args["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let existing = CreativeArtifactGenerator.existingAsset(for: creationKey) {
+                    return ToolExecutionResult(success: true, output: "Reused the previously saved matching document:\n\(existing.filePath)")
+                }
+                let allowedExtensions: Set<String> = ["md", "txt", "json", "swift", "py", "html", "css", "js", "ts", "csv", "sh", "rs", "go", "java"]
+                guard !safeName.isEmpty, allowedExtensions.contains(URL(fileURLWithPath: safeName).pathExtension.lowercased()) else {
+                    return ToolExecutionResult(success: false, output: "", error: "Use a supported Markdown, text, data, or source-code filename extension.")
+                }
+                let directory = WitnessPaths.assets.appendingPathComponent("Generated", isDirectory: true)
+                let fileURL = directory.appendingPathComponent(safeName).standardizedFileURL
+                guard fileURL.deletingLastPathComponent() == directory.standardizedFileURL else {
+                    return ToolExecutionResult(success: false, output: "", error: "The filename must stay inside Witness/Assets/Generated.")
+                }
+                guard content.utf8.count <= 10 * 1024 * 1024 else {
+                    return ToolExecutionResult(success: false, output: "", error: "Generated documents are limited to 10 MB.")
+                }
+                do {
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    if FileManager.default.fileExists(atPath: fileURL.path), let creationKey {
+                        let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                        let sourceExtensions = ["swift", "py", "html", "css", "js", "ts", "sh", "rs", "go", "java"]
+                        let isSource = sourceExtensions.contains(fileURL.pathExtension.lowercased())
+                        let recovered = UnifiedAsset(name: title?.isEmpty == false ? title! : safeName,
+                                                     type: isSource ? .code : .document, studioId: "publishing", filePath: fileURL.path,
+                                                     fileSizeBytes: Int64(size), metadata: ["Format": fileURL.pathExtension.uppercased(), "CreationKey": creationKey],
+                                                     tags: ["Generated", "Document"])
+                        StudioRegistry.shared.recordAsset(recovered)
+                        return ToolExecutionResult(success: true, output: "Recovered the matching saved document:\n\(fileURL.path)")
+                    }
+                    guard !FileManager.default.fileExists(atPath: fileURL.path) else {
+                        return ToolExecutionResult(success: false, output: "", error: "\(safeName) already exists. Choose a new filename to avoid overwriting it.")
+                    }
+                    try Data(content.utf8).write(to: fileURL, options: .atomic)
+                    let isSource = ["swift", "py", "html", "css", "js", "ts", "sh", "rs", "go", "java"].contains(fileURL.pathExtension.lowercased())
+                    let asset = UnifiedAsset(name: title?.isEmpty == false ? title! : safeName,
+                                             type: isSource ? .code : .document, studioId: "publishing", filePath: fileURL.path,
+                                             fileSizeBytes: Int64(content.utf8.count), metadata: ["Format": fileURL.pathExtension.uppercased(), "CreationKey": creationKey ?? ""],
+                                             tags: ["Generated", "Document"])
+                    StudioRegistry.shared.recordAsset(asset)
+                    return ToolExecutionResult(success: true, output: "Created and registered the finished artifact at:\n\(fileURL.path)")
+                } catch {
+                    return ToolExecutionResult(success: false, output: "", error: "Could not save artifact: \(error.localizedDescription)")
+                }
+            }
+        ))
+
+        register(tool: ToolDefinition(
+            id: "create_ken_burns_film",
+            name: "Create Motion Film from Image",
+            description: "Render a real H.264 1080p MP4 from an existing Witness image using a smooth Ken Burns camera move. For a prompt-only film, first generate a still with draw_things_art_generate, then pass its returned image path here. Saves and registers the MP4.",
+            parameters: [
+                ToolParameterSchema(name: "image_path", type: "string", description: "Path returned by the image generation tool or an image in the Witness Assets folder"),
+                ToolParameterSchema(name: "prompt", type: "string", description: "Film title or visual direction for artifact metadata"),
+                ToolParameterSchema(name: "duration_seconds", type: "number", description: "Duration from 3 to 30 seconds", required: false),
+                ToolParameterSchema(name: "idempotency_key", type: "string", description: "Optional stable key used to reuse a previously rendered film", required: false)
+            ],
+            requiredTier: .assist,
+            requiresExplicitApproval: false,
+            handler: { args in
+                guard let imagePath = args["image_path"] as? String,
+                      let prompt = args["prompt"] as? String else {
+                    return ToolExecutionResult(success: false, output: "", error: "image_path and prompt are required.")
+                }
+                let duration = (args["duration_seconds"] as? Double) ?? 8
+                do {
+                    let asset = try await CreativeArtifactGenerator.createKenBurnsVideo(imagePath: imagePath, prompt: prompt, duration: duration,
+                                                                                        idempotencyKey: args["idempotency_key"] as? String)
+                    return ToolExecutionResult(success: true, output: "Rendered and registered the MP4 film (\(asset.metadata["Duration"] ?? "") at 1080p/24 fps):\n\(asset.filePath)")
+                } catch {
+                    return ToolExecutionResult(success: false, output: "", error: error.localizedDescription)
+                }
+            }
+        ))
+
+        register(tool: ToolDefinition(
+            id: "create_ambient_soundscape",
+            name: "Create Ambient Soundscape",
+            description: "Create a real local 48 kHz stereo WAV using procedural noise or synthesizer tones. This is an ambient texture generator, not a neural instrument or vocal composer. Saves and registers the audio file.",
+            parameters: [
+                ToolParameterSchema(name: "prompt", type: "string", description: "Soundscape purpose and mood for artifact metadata"),
+                ToolParameterSchema(name: "style", type: "string", description: "One of rain, wind, drone, or space"),
+                ToolParameterSchema(name: "duration_seconds", type: "number", description: "Duration from 5 to 300 seconds", required: false),
+                ToolParameterSchema(name: "idempotency_key", type: "string", description: "Optional stable key used to reuse a previously rendered soundscape", required: false)
+            ],
+            requiredTier: .assist,
+            requiresExplicitApproval: false,
+            handler: { args in
+                guard let prompt = args["prompt"] as? String, let style = args["style"] as? String else {
+                    return ToolExecutionResult(success: false, output: "", error: "prompt and style are required.")
+                }
+                let duration = (args["duration_seconds"] as? Double) ?? 30
+                do {
+                    let asset = try await CreativeArtifactGenerator.createAmbientAudio(prompt: prompt, style: style, duration: duration,
+                                                                                       idempotencyKey: args["idempotency_key"] as? String)
+                    return ToolExecutionResult(success: true, output: "Rendered and registered the procedural soundscape (\(asset.metadata["Style"] ?? "ambient"), \(asset.metadata["Duration"] ?? "")):\n\(asset.filePath)")
+                } catch {
+                    return ToolExecutionResult(success: false, output: "", error: error.localizedDescription)
+                }
             }
         ))
     }

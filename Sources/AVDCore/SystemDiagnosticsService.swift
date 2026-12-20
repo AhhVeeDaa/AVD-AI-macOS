@@ -69,6 +69,15 @@ public final class SystemDiagnosticsService: @unchecked Sendable {
         // 7. Local storage paths
         entries.append(checkLocalStorage())
 
+        // 8. Local image generation backend
+        let drawThingsReady = await DrawThingsImageGenerator.apiIsReady()
+        entries.append(DiagnosticEntry(
+            component: "Draw Things Image Backend",
+            health: drawThingsReady ? .healthy : .needsSetup,
+            observation: drawThingsReady ? "Local Draw Things HTTP API is responding on port 7860." : "Draw Things is not responding on localhost port 7860.",
+            recommendation: drawThingsReady ? nil : "Open Draw Things and enable its local HTTP API server to use prompt-to-image generation."
+        ))
+
         return entries
     }
 
@@ -76,6 +85,16 @@ public final class SystemDiagnosticsService: @unchecked Sendable {
 
     private func checkModelRouter() async -> DiagnosticEntry {
         let cfg = ModelRouter.shared.config
+        if cfg.providerType == .mlx {
+            let selectedModel = LocalMLXModelCatalog.discover().first { $0.path == cfg.modelName }
+            return DiagnosticEntry(
+                component: "Model Router",
+                health: selectedModel != nil ? .healthy : .needsSetup,
+                observation: selectedModel.map { "On-device MLX checkpoint selected: \($0.displayName), \($0.sizeDescription), \($0.quantization). No model server required." }
+                    ?? "On-device MLX provider selected with model ID \(cfg.modelName). A remote ID may require a first-use download.",
+                recommendation: selectedModel != nil ? nil : "Choose a checkpoint under Downloaded MLX models to stay fully offline."
+            )
+        }
         let result = await ModelRouter.shared.checkHealth()
         switch result {
         case .success(let msg):
@@ -158,36 +177,18 @@ public final class SystemDiagnosticsService: @unchecked Sendable {
     }
 
     private func checkNetworkReachability() async -> DiagnosticEntry {
-        // Lightweight probe: try connecting to 8.8.8.8:53 with a short timeout
-        return await withCheckedContinuation { continuation in
-            let host = "8.8.8.8"
-            let port: UInt16 = 53
-            let queue = DispatchQueue(label: "com.awitness.diagnostics.net")
-            queue.async {
-                let url = URL(string: "https://www.google.com")!
-                var request = URLRequest(url: url)
-                request.timeoutInterval = 4.0
-                request.httpMethod = "HEAD"
-                let semaphore = DispatchSemaphore(value: 0)
-                var reachable = false
-                let task = URLSession.shared.dataTask(with: request) { _, resp, _ in
-                    if let http = resp as? HTTPURLResponse, http.statusCode < 600 {
-                        reachable = true
-                    }
-                    semaphore.signal()
-                }
-                task.resume()
-                _ = semaphore.wait(timeout: .now() + 5.0)
-                let entry = DiagnosticEntry(
-                    component: "Network Reachability",
-                    health: reachable ? .healthy : .degraded,
-                    observation: reachable
-                        ? "Internet reachable (DNS \(host):\(port) + HTTPS probe succeeded)"
-                        : "Network appears unreachable or heavily firewalled",
-                    recommendation: reachable ? nil : "Tools that require internet access (fetch_web_page, etc.) will fail until connectivity is restored."
-                )
-                continuation.resume(returning: entry)
-            }
+        var request = URLRequest(url: URL(string: "https://www.google.com")!)
+        request.timeoutInterval = 5
+        request.httpMethod = "HEAD"
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            return DiagnosticEntry(component: "Network Reachability", health: .healthy,
+                                   observation: "HTTPS reachable (HTTP \(http.statusCode)); network dependent tools can make requests.")
+        } catch {
+            return DiagnosticEntry(component: "Network Reachability", health: .degraded,
+                                   observation: "Internet probe did not succeed.", error: error.localizedDescription,
+                                   recommendation: "Check network access if you use tools that fetch web content.")
         }
     }
 
